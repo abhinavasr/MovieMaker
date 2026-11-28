@@ -40,13 +40,19 @@ MAX_SOURCES = 4
 # cfg.IMAGE_MODEL (FLUX.2 klein). Qwen-Image-2.1 is one checkpoint that both draws
 # and edits; WIS measured ~10 s (turbo) and ~15-46 s (base) per picture.
 MODELS = {
-    "flux-2-klein-9b": "FLUX.2 klein — the default; fast, strong photographic look",
+    "flux-2-klein-9b": "FLUX.2 klein — the default; fast, strong photographic look; best for "
+                       "pictures from text and scenery. Editing a real person's photo with it "
+                       "changes their face (2026-11-28: four hairstyles, four different men)",
     "qwen-image-2.1-turbo": "Qwen-Image-2.1 turbo — ~10 s; strong lettering and editing; "
                             "no negative prompt",
-    "qwen-image-2.1": "Qwen-Image-2.1 base — slower (25 steps), the most careful Qwen result",
+    "qwen-image-2.1": "Qwen-Image-2.1 base — slower (25 steps), the most careful Qwen result; "
+                      "the best for changing one thing in a real photo of a person (hair, "
+                      "clothes, background) while keeping their face exactly (2026-11-28)",
     # Added 2026-11-24 so the person can switch when one model draws a view wrong.
-    "qwen-image-edit-2511": "Qwen-Image-Edit 2511 — made for edits; keeps a person's identity "
-                            "well; up to 3 source pictures",
+    "qwen-image-edit-2511": "Qwen-Image-Edit 2511 — for putting people from several pictures "
+                            "into ONE new scene (the studio's shots use it with cast cards); up "
+                            "to 3 source pictures. On a single real photo it smooths the face; "
+                            "use qwen-image-2.1 for that",
     # Not flux-2-dev: with source pictures it ran out of memory on this 24 GB card every
     # time (2026-11-24, twice, including on a clear card).
 }

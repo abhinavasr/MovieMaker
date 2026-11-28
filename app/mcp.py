@@ -84,7 +84,7 @@ shell goes in with get_upload_link; otherwise send them to the project page.
 
 The studio also makes still pictures with generate_image: from a prompt alone (text-to-image), \
 or from up to 4 source pictures plus a prompt saying what to change or combine (image-to-image). \
-`model` chooses FLUX.2 klein (default) or Qwen-Image-2.1 (turbo or base; strong at lettering). \
+`model` chooses FLUX.2 klein (default; pictures from text) or Qwen-Image-2.1 (turbo or base; strong at lettering, and the one that keeps a real person's face when you change their hair, clothes or background). \
 Sources can be a file in this chat, a public URL, an earlier image_id, or a project's pictures. \
 It usually finishes within the call (10-30 s); if it is still generating, call get_image. \
 To edit a result, pass its image_id as a source. To use one in a video, add_file(image_id=...).
@@ -1522,9 +1522,12 @@ TOOLS = [
           "Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project "
           "`pictures` and `urls` — numbered in THAT order, which is what \"picture 1\" in "
           "the prompt refers to. An edit with no size given comes back at the first "
-          "source's size. `model` picks the generator: flux-2-klein-9b (default), or "
-          "qwen-image-2.1-turbo / qwen-image-2.1 — Qwen-Image-2.1, one model that draws AND "
-          "edits, notably good at lettering and text in pictures. "
+          "source's size. `model` -- CHOOSE it for the action (measured 2026-11-28): "
+          "flux-2-klein-9b (the default) for pictures from text and scenery; qwen-image-2.1 to "
+          "change one thing in a real photo of a person (hair, clothes, background) while "
+          "keeping their face exactly -- klein changes the face; qwen-image-edit-2511 to put "
+          "people from several pictures into one new scene; qwen-image-2.1 / -turbo for "
+          "lettering and text in pictures. "
           "Usually returns the finished picture within the call; if `status` is not "
           "`succeeded`, call get_image. Counts against the account's hourly image limit.",
           _generate_image,

@@ -911,6 +911,13 @@ Rules:
 - People can attach pictures only on a project page; if one is needed, give them its page_url.
 - A command from the person beats your plan: if they say stop, cancel or change something,
   do that.
+- CHOOSE THE MODEL FOR EVERY ACTION (the person, 2026-11-28: "always ask the planner to evaluate
+  and choose between models for an action"): before each picture, video or voice step, judge
+  which model fits THIS action from the tool's model notes and pass it, with the reason in
+  `why` ("qwen-image-2.1: keeps his face while changing only the hair"). After editing a real
+  person's photo, LOOK at the result next to the original: if the face, skin or glasses
+  changed, redo it with a better-suited model on your own -- the person should not have to
+  point it out.
 - WHAT KIND OF VIDEO, first (the same choices as the New production form): a podcast (two
   hosts talk a topic -> make_podcast), a short film, a series episode, a short vertical video
   (Reels/Shorts), an explainer/documentary, a music video, or something else. If the request
