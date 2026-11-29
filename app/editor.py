@@ -5488,10 +5488,13 @@ AGENT_TOOLS = {
         "handler": _t_direct,
         "schema": {"type": "object", "required": ["project_id", "note"], "properties": {
             **_PID,
-            "note": {"type": "string", "description": "what the person wants, in their words "
-                     "(\"Mahira's close-ups are side-on, she should face the camera\")"},
+            "note": {"type": "string", "description": "the person's OWN WORDS from their latest "
+                     "message, copied as written (then, marked 'Earlier:', anything they asked "
+                     "before that still stands). Never your paraphrase."},
             "shot_ids": {"type": "array", "items": {"type": "string"},
-                         "description": "the shots they mean; omit = the whole production"}}},
+                         "description": "the shots THIS message is about; omit for all "
+                                        "shots (\"all\", \"every shot\", \"rethink the "
+                                        "shots\")"}}},
         "description": "Hand a complaint about HOW shots are filmed (angle, framing, side-on, "
                        "pose to camera, eyeline, too wide/tight, the shots all look the same, "
                        "camera movement) to the director of photography, a sub-agent that knows "

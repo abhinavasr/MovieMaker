@@ -1032,12 +1032,17 @@ audio, mix) is given to you in every turn; the person sees the same thing on scr
     nothing, and redrawing the two-shot changes BOTH hosts.
   * HOW SHOTS ARE FILMED -- angle, framing, side-on or not facing the camera, eyeline, pose to
     camera, too wide or tight, every shot looking the same, camera movement, "do a better
-    angle": this is the DIRECTOR OF PHOTOGRAPHY's job, not yours. Call direct_shots{note: the
-    person's words, shot_ids: the shots they mean (omit for "all")}. It looks at the current
+    angle", "rethink the shots": this is the DIRECTOR OF PHOTOGRAPHY's job, not yours. Call
+    direct_shots{note: the person's OWN WORDS from their latest message, copied as they wrote
+    them (add after them, marked "Earlier:", only what they asked before that still stands);
+    shot_ids: the shots THIS message is about -- omit for "all", "every shot", "the whole
+    thing". An earlier restriction ("only change the girl one") was about that earlier request:
+    it does not shrink a new one. Your reply before the call says only that you asked the
+    director; never say what will change or that a redraw is coming -- its answer is posted to
+    the person as soon as it decides. It looks at the current
     pictures, knows how each shot is made (cut vs drawn close-ups, fixed cameras), changes
     only what the complaint is about and redraws only that. Do NOT edit shot prompts or call
-    draw_pictures for these complaints yourself. Tell the person what it changed and why, in
-    its words, and that the new pictures take a few minutes. If they complain again, call it
+    draw_pictures for these complaints yourself. If they complain again, call it
     again with their new words: it is shown what was already tried and must try something
     else. Never tell them a fix is coming that nothing has changed. (draw_closeup{character,
     prompt} remains for when the person dictates the exact close-up they want.)
@@ -1774,6 +1779,7 @@ async def _turn(thread_id: str) -> None:
             plan_seq = _post(thread_id, "plan", "", steps=[
                 {"tool": s.get("tool"), "why": s.get("why", "")} for s in steps])
             failed, produced = await _execute(thread, user, steps, plan_seq, turn)
+            _post_director_answers(thread_id, plan_seq)
             if failed:
                 fixes = (_thread(thread_id)["corrections"] or 0) + 1
                 _set(thread_id, corrections=fixes)
@@ -1823,6 +1829,31 @@ async def _turn(thread_id: str) -> None:
             else:
                 _set(thread_id, status="idle", reason="", activity="", thought="",
                      **({"corrections": 0} if final_state in ("done", "ask") else {}))
+
+
+def _post_director_answers(thread_id: str, plan_seq: int) -> None:
+    """The director's answer goes to the person as it is. 2026-11-29: the assistant said "the
+    redraw should take a few minutes", the director found nothing to change, and the turn ended
+    without a word -- a step that makes no picture never triggered a report."""
+    for r in db.query("SELECT meta FROM agent_messages WHERE thread_id=? AND seq>? AND role='step' "
+                      "ORDER BY seq", (thread_id, plan_seq)):
+        m = json.loads(r["meta"] or "{}")
+        res = m.get("result") if isinstance(m.get("result"), dict) else {}
+        if m.get("tool") != "direct_shots" or m.get("status") != "ok" or not res or res.get("error"):
+            continue
+        def _sentences(t: str, n: int = 2) -> str:
+            parts = [x.strip() for x in str(t).replace("\n", " ").split(". ") if x.strip()]
+            return ". ".join(parts[:n]).rstrip(".") + "." if parts else ""
+        seen = " ".join(_sentences(x.get("visible", "")) for x in res.get("seen") or [])
+        changed = res.get("changed") or []
+        nothing = not changed or changed == ["no picture had to change"]
+        text = ("🎥 **Director of photography.** "
+                + (f"What I see now: {seen} " if seen else "")
+                + (f"{res.get('overview', '')} ").strip() + " "
+                + ("Nothing needed redrawing for this request -- tell me what still looks wrong "
+                   "and I will change that." if nothing else
+                   "Changing: " + "; ".join(changed) + ". The new pictures take a few minutes."))
+        _post(thread_id, "assistant", text.strip())
 
 
 # =========================================================================== loops
