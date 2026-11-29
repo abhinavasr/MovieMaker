@@ -148,6 +148,8 @@ def _brief(pid: str, shot) -> str:
             f"THIS shot: \"{shot['title']}\", framing {shot['framing'] or 'not set'} "
             f"({FRAMING.get(shot['framing'] or '', 'choose what tells the moment best')}).\n"
             f"What happens in it: {(shot['prompt'] or '').strip()}\n"
+            + (f"The director's camera for it (follow it): {dp['camera']}\n"
+               if (dp := _jl(shot['opts'], {}).get('dp') or {}).get('camera') else "") +
             f"Picture shape: {params.get('aspect', '9:16')}.\n"
             f"Cast you may use:\n{cast}")
 

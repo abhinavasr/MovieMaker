@@ -2009,7 +2009,8 @@ async def picture_options(project, user: auth.User, shot_id: str, prompt: str = 
                "OTS": "over-the-shoulder shot", "POV": "point-of-view shot",
                "2S": "two-shot", "INSERT": "insert shot"}.get(shot["framing"], "")
     text = prompt.strip() or (plan or {}).get("prompt") or " ".join(
-        x for x in (framing, shot["prompt"], _shot_context(pid, shot)) if x)
+        x for x in (framing, shot["prompt"], (_jl(shot["opts"], {}).get("dp") or {}).get("camera"),
+                    _shot_context(pid, shot)) if x)
     if not text:
         raise HTTPException(400, "describe the picture, or give the shot a title and prompt")
     params = db.params_of(project)
@@ -2051,6 +2052,13 @@ async def picture_options(project, user: auth.User, shot_id: str, prompt: str = 
     return ids
 
 
+def drawn_closeups(pid: str) -> set[str]:
+    """Characters whose close-up camera is drawn from its own prompt instead of cut out of the
+    two-shot (project params `_drawn_cams`, a list of prod_refs ids)."""
+    project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+    return set(db.params_of(project).get("_drawn_cams") or []) if project else set()
+
+
 async def fixed_camera(project, user: auth.User, shot) -> str | None:
     """Fixed cameras (a template's set-ups, e.g. a podcast's two-shot and one close-up per
     host): every shot on the same camera shows the SAME approved frame, and a close-up is cut
@@ -2076,9 +2084,12 @@ async def fixed_camera(project, user: auth.User, shot) -> str | None:
         _drop_unused_asset(pid, shot["asset_id"])
         _touch(pid)
         return "assigned"
-    if cam == "2S":
-        # Only the first two-shot in film order is drawn; the others wait for it.
-        first = next((x for x in ordered_shots(pid) if _jl(x["opts"], {}).get("camera") == "2S"), None)
+    if cam == "2S" or cam in drawn_closeups(pid):
+        # Only the camera's first shot in film order is drawn; the others wait for it. A host's
+        # close-up is DRAWN (not cut from the two-shot) once the person asked for it: a crop keeps
+        # the pose the two-shot gave them -- 2026-11-29, Mahira was three-quarter turned towards
+        # her co-host, so all 8 of her close-ups were side-on and "face the camera" changed nothing.
+        first = next((x for x in ordered_shots(pid) if _jl(x["opts"], {}).get("camera") == cam), None)
         return None if first is None or first["id"] == shot["id"] else "wait"
     if not any(_jl(s["opts"], {}).get("camera") == "2S" for s in ordered_shots(pid)):
         return None                                    # no two-shot to cut from: draw it
@@ -2685,6 +2696,13 @@ async def _run_auto_shots() -> None:
         checked: set = set()
         drawing: set = set()
         if cfg.PROMPT_POLISH:
+            # The director of photography frames the production once, before its first
+            # pictures: framing, angle and eyeline per shot, cut or drawn close-ups (director.py).
+            from app import director
+            try:
+                await director.ensure(pid, None, since=started)
+            except Exception as exc:                           # noqa: BLE001
+                log.warning("camera plan for %s: %s", pid, exc)
             # Plan every waiting shot's picture in ONE turn of the planner model, rather
             # than loading it once per shot (shotpics.plan_many skips planned ones).
             need = [j["shot"] for j in jobs if (row := db.one(
@@ -5026,11 +5044,18 @@ async def _t_draw(user, args, base):
         # 2026-11-26: asked to fix inconsistent characters, the assistant had no way to redraw.
         pid = project["id"]
         want = args.get("shot_ids") or [s["id"] for s in ordered_shots(pid) if s["asset_id"]]
-        # Fixed cameras share one frame (close-ups are cut from the two-shot): redrawing any of
-        # them redraws the whole set, or the rest would hand the old frame straight back.
-        if any(_jl(s["opts"], {}).get("camera") for s in ordered_shots(pid) if s["id"] in want):
-            want = list(dict.fromkeys(list(want) + [s["id"] for s in ordered_shots(pid)
-                                                    if _jl(s["opts"], {}).get("camera")]))
+        # Fixed cameras share one frame: redrawing a shot redraws its camera's other shots too,
+        # or they would hand the old frame straight back. The two-shot and the close-ups cut from
+        # it go together; a DRAWN close-up (drawn_closeups) depends on nothing else, so only its
+        # own shots are redrawn -- "only change the girl one" must not redraw her co-host
+        # (2026-11-29: 8 shots asked, all 19 redrawn).
+        cam_of = {s["id"]: _jl(s["opts"], {}).get("camera") for s in ordered_shots(pid)}
+        drawn = drawn_closeups(pid)
+        asked = {cam_of.get(sid) for sid in want} - {None}
+        if asked:
+            linked = {c for c in cam_of.values() if c and c not in drawn} if asked - drawn else set()
+            cams = linked | (asked & drawn)
+            want = list(dict.fromkeys(list(want) + [sid for sid, c in cam_of.items() if c in cams]))
             args = {**args, "shot_ids": want}
         for sid in want:
             sh = db.one("SELECT id FROM shots WHERE id=? AND project_id=?", (sid, pid))
@@ -5050,6 +5075,70 @@ async def _t_draw(user, args, base):
                 "progress": drawing_progress(project["id"])} if already else {}),
             "note": "characters' and places' pictures and views, then each shot's picture; "
                     "no videos are made (render_shots is a separate step the person asks for)"}
+
+
+def set_closeup(pid: str, user, ref_id: str, drawn: bool, prompt: str = "",
+                queue: bool = True) -> dict:
+    """A host's close-up camera: DRAWN from its first shot's prompt, or CUT out of the two-shot
+    (the default: a crop cannot drift from the two-shot's face). `queue` clears the camera's
+    pictures and queues them again; without it only the setting (and prompt) change -- for a
+    caller that is itself the drawing loop (director.ensure)."""
+    ref = db.one("SELECT * FROM prod_refs WHERE id=? AND project_id=? AND kind='character'",
+                 (ref_id, pid))
+    if ref is None:
+        return {"error": f"no character {ref_id!r} in this production"}
+    shots = [s for s in ordered_shots(pid) if _jl(s["opts"], {}).get("camera") == ref["id"]]
+    if not shots:
+        return {"error": f"{ref['name']} has no close-up camera in this production (no shot has "
+                         f"opts.camera = {ref['id']})"}
+    project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+    params = db.params_of(project)
+    cams = set(params.get("_drawn_cams") or [])
+    cams = cams | {ref["id"]} if drawn else cams - {ref["id"]}
+    params["_drawn_cams"] = sorted(cams)
+    db.set_params(pid, params)
+    prompt = (prompt or "").strip()
+    if drawn and prompt:             # the camera's look lives in its first shot's prompt
+        db.run("UPDATE shots SET prompt=? WHERE id=?", (prompt[:1900], shots[0]["id"]))
+    later = []
+    if queue:
+        for s in shots:
+            db.run("UPDATE shots SET asset_id=NULL, status=CASE WHEN status='done' THEN 'stale' "
+                   "ELSE status END WHERE id=?", (s["id"],))
+        _touch(pid)
+        project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+        _, later = prepare_render(project, user, [s["id"] for s in shots], "pictures")
+    _touch(pid)
+    return {"project_id": pid, "character": ref["name"], "close_up": "drawn" if drawn else "cut",
+            "shots": len(shots), "drawing": len(later),
+            "note": (f"{ref['name']}'s close-up is drawn ONCE from shot {shots[0]['id']}'s prompt "
+                     f"(their approved face and look pictures as sources; two options, the reviewer "
+                     f"picks) and all {len(shots)} of their close-up shots share that frame; the "
+                     f"two-shot and the other host are unchanged."
+                     if drawn else
+                     f"{ref['name']}'s close-ups are cut out of the two-shot again (their pose is "
+                     f"whatever the two-shot gives them)")}
+
+
+async def _t_closeup(user, args, base):
+    project = _agent_project(user, args)
+    pid = project["id"]
+    rid = resolve_ref(pid, args.get("character"))
+    if not rid:
+        return {"error": f"no character {args.get('character')!r} in this production"}
+    return set_closeup(pid, user, rid, args.get("drawn", True) is not False,
+                       str(args.get("prompt") or ""), queue=True)
+
+
+async def _t_direct(user, args, base):
+    """The director of photography (a 27B sub-agent): camera plan for these shots."""
+    from app import director
+    project = _agent_project(user, args)
+    note = str(args.get("note") or "").strip()
+    if not note:
+        return {"error": "say what the person wants changed (their words) in `note`"}
+    return await director.direct(project["id"], user, note,
+                                 [str(x) for x in args.get("shot_ids") or []] or None)
 
 
 async def _t_approve(user, args, base):
@@ -5395,6 +5484,41 @@ AGENT_TOOLS = {
         "description": "Make a shot follow the motion and camera movement of another shot's clip "
                        "(a reference video, up to 3 per shot). Switches the shot to Picture + "
                        "references. The person can also upload their own reference videos."},
+    "direct_shots": {
+        "handler": _t_direct,
+        "schema": {"type": "object", "required": ["project_id", "note"], "properties": {
+            **_PID,
+            "note": {"type": "string", "description": "what the person wants, in their words "
+                     "(\"Mahira's close-ups are side-on, she should face the camera\")"},
+            "shot_ids": {"type": "array", "items": {"type": "string"},
+                         "description": "the shots they mean; omit = the whole production"}}},
+        "description": "Hand a complaint about HOW shots are filmed (angle, framing, side-on, "
+                       "pose to camera, eyeline, too wide/tight, the shots all look the same, "
+                       "camera movement) to the director of photography, a sub-agent that knows "
+                       "film grammar and how this studio makes each shot. It LOOKS at the current "
+                       "pictures, changes only what the complaint is about (e.g. draws one host's "
+                       "close-up instead of cutting it from the two-shot) and redraws only that; "
+                       "the rest stays. Returns what it changed and a reason per shot -- tell the "
+                       "person that, in plain words. Pictures only, never video. ~2-6 min."},
+    "draw_closeup": {
+        "handler": _t_closeup,
+        "schema": {"type": "object", "required": ["project_id", "character"], "properties": {
+            **_PID,
+            "character": {"type": "string", "description": "the host's name or ref id"},
+            "prompt": {"type": "string", "description": "the close-up as a cinematographer "
+                       "describes it: framing, camera height and angle, where they look, pose, "
+                       "light, background (e.g. 'Medium close-up, eye-level, straight on, she faces "
+                       "the lens squarely, shoulders square to camera, soft key light, the studio's "
+                       "neon sign blurred behind her')"},
+            "drawn": {"type": "boolean", "description": "true (default): draw this close-up from "
+                      "the prompt. false: go back to cutting it out of the two-shot"}}},
+        "description": "Fixed-camera productions (podcasts): a host's close-up is normally CUT "
+                       "OUT of the two-shot, so it has whatever pose and angle the two-shot gave "
+                       "them, and its shots' prompts are never read. When the person wants that "
+                       "host's close-up different (face the camera, not side-on, another angle, "
+                       "tighter, a different look), use THIS: it draws that host's close-up once "
+                       "from the prompt, every one of their close-up shots shares it, and the "
+                       "two-shot and the other host stay exactly as they are. ~4 min."},
     "draw_pictures": {
         "handler": _t_draw,
         "schema": {"type": "object", "required": ["project_id"], "properties": {
@@ -5539,7 +5663,8 @@ AGENT_TOOLS = {
         "description": "Join every shot's clip and mix the timeline into the final film."},
 }
 EDITOR_HEAVY = {"shot_picture_options", "render_shots", "add_dialogue", "add_music",
-                "make_ref_picture", "draw_pictures", "design_voice", "edit_picture"}
+                "make_ref_picture", "draw_pictures", "draw_closeup", "direct_shots", "design_voice",
+                "edit_picture"}
 
 
 # =========================================================================== API

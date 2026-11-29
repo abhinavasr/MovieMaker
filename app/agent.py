@@ -495,9 +495,9 @@ async def _run_tool(user, name: str, args: dict, base: str,
 # ---------------------------------------------------------------- the planner model
 # Everything the studio asks "the planner model" runs on Qwen3.8-Flash-Next (llama.cpp behind
 # llama-swap, container `flashnext`) since 2026-11-28 -- the person: "why don't we set up the
-# whole thing with Flash-Next". Callers keep speaking Ollama's /api/chat; requests for
-# cfg.PLANNER_MODEL are translated here (images, JSON schema, thinking, streaming) and the
-# answer comes back in Ollama's shape. If Flash-Next fails, the 27B on Ollama answers, and
+# whole thing with Flash-Next". Only the assistant's planning turn (_stream_plan) goes there,
+# translated from Ollama's /api/chat (images, JSON schema, thinking, streaming) and answered in
+# Ollama's shape; every sub-agent stays on the 27B (see _ollama). If Flash-Next fails, the 27B on Ollama answers, and
 # For a person on Flash-Next there is no fallback to the 27B (2026-11-28: "let's not use any
 # other except Flash-Next"); a failed call is tried once more, then it fails.
 # The CPU executors stay on Ollama.
@@ -547,27 +547,6 @@ def _to_openai(payload: dict, stream: bool) -> dict:
     return body
 
 
-def _from_openai(res: dict) -> dict:
-    ch = (res.get("choices") or [{}])[0]
-    msg = ch.get("message") or {}
-    tm = res.get("timings") or {}
-    return {"model": cfg.PLANNER_LLM_MODEL, "done": True,
-            "done_reason": "length" if ch.get("finish_reason") == "length" else "stop",
-            "message": {"role": "assistant", "content": msg.get("content") or "",
-                        "thinking": msg.get("reasoning_content") or ""},
-            "prompt_eval_count": tm.get("prompt_n"), "eval_count": tm.get("predicted_n"),
-            "prompt_eval_duration": int((tm.get("prompt_ms") or 0) * 1e6),
-            "eval_duration": int((tm.get("predicted_ms") or 0) * 1e6)}
-
-
-async def _flash_chat(payload: dict, timeout: float) -> dict:
-    async with httpx.AsyncClient(timeout=httpx.Timeout(max(timeout, 1200.0), connect=10)) as c:
-        r = await c.post(f"{cfg.PLANNER_LLM_URL}/v1/chat/completions", json=_to_openai(payload, False))
-    if r.status_code >= 400:
-        raise RuntimeError(f"flash-next: {r.status_code} {r.text[:300]}")
-    return _from_openai(r.json())
-
-
 async def flash_unload() -> None:
     if not cfg.PLANNER_LLM_URL:
         return
@@ -578,16 +557,28 @@ async def flash_unload() -> None:
         log.warning("could not unload Flash-Next: %s", exc)
 
 
+async def _drop_27b_from_card() -> None:
+    """Unload the 27B from Ollama if it is loaded (asking to unload a model that is not loaded
+    would load it first)."""
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            ps = (await client.get(f"{cfg.OLLAMA_URL}/api/ps")).json()
+        if any(cfg.PLANNER_MODEL in (m.get("name"), m.get("model")) for m in ps.get("models") or []):
+            async with httpx.AsyncClient(timeout=60) as client:
+                await client.post(f"{cfg.OLLAMA_URL}/api/generate",
+                                  json={"model": cfg.PLANNER_MODEL, "keep_alive": 0})
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("could not unload %s before Flash-Next: %s", cfg.PLANNER_MODEL, exc)
+
+
 async def _ollama(path: str, payload: dict, timeout: float = 900.0) -> dict:
+    # Sub-agents (picture plans and reviews, prompt writing, executor fixes, summaries) ALWAYS run
+    # on the 27B, whatever the person chose: only the assistant's own planning turn
+    # (_stream_plan) runs on Flash-Next. 2026-11-29, the person: "the subagents should always be
+    # 27b not flash next even if the default model is flash next". Both do not fit on the card
+    # together, so Flash-Next is unloaded first when this person uses it.
     if path == "/api/chat" and _use_flash(payload):
-        try:
-            return await _flash_chat(payload, timeout)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:                               # noqa: BLE001
-            log.warning("Flash-Next call failed (%s); trying once more", str(exc)[:200])
-            await asyncio.sleep(5)
-            return await _flash_chat(payload, timeout)
+        await flash_unload()
     async with httpx.AsyncClient(timeout=timeout) as client:
         resp = await client.post(f"{cfg.OLLAMA_URL}{path}", json=payload)
     if resp.status_code >= 400:
@@ -1036,6 +1027,20 @@ audio, mix) is given to you in every turn; the person sees the same thing on scr
     a quick back-and-forth -> "2S" (talk2). To change how the cameras look, draw_pictures
     {redraw: true} on any of those shots: the studio redraws the two-shot and cuts the close-ups
     again for all of them.
+    A CUT close-up has the pose the two-shot gave that host, and its shots' PROMPTS ARE NEVER
+    READ: editing them ("frontal", "straight on face", "eye-level") and redrawing changes
+    nothing, and redrawing the two-shot changes BOTH hosts.
+  * HOW SHOTS ARE FILMED -- angle, framing, side-on or not facing the camera, eyeline, pose to
+    camera, too wide or tight, every shot looking the same, camera movement, "do a better
+    angle": this is the DIRECTOR OF PHOTOGRAPHY's job, not yours. Call direct_shots{note: the
+    person's words, shot_ids: the shots they mean (omit for "all")}. It looks at the current
+    pictures, knows how each shot is made (cut vs drawn close-ups, fixed cameras), changes
+    only what the complaint is about and redraws only that. Do NOT edit shot prompts or call
+    draw_pictures for these complaints yourself. Tell the person what it changed and why, in
+    its words, and that the new pictures take a few minutes. If they complain again, call it
+    again with their new words: it is shown what was already tried and must try something
+    else. Never tell them a fix is coming that nothing has changed. (draw_closeup{character,
+    prompt} remains for when the person dictates the exact close-up they want.)
   * CHART SHOTS (make "graphic"): an animated chart of numbers (opts.chart = {kind: compare |
     single | share | trend, title, items: [{label, value, display}], source, speaker}), drawn by
     the studio with no GPU while the speaker's line plays over it. Use only numbers from checked
@@ -1361,6 +1366,7 @@ async def _stream_flash(thread_id: str, payload: dict) -> dict:
 async def _stream_plan(thread_id: str, payload: dict) -> dict:
     """Call the planner streaming, so the page can show its thinking live."""
     if _use_flash(payload):
+        await _drop_27b_from_card()          # a sub-agent may have left it loaded (see _ollama)
         try:
             return await _stream_flash(thread_id, payload)
         except asyncio.CancelledError:
