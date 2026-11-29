@@ -182,6 +182,8 @@ def _brief(pid: str, note: str, scope: set | None) -> str:
                              + (" [LOCKED: do not change]" if sc["locked"] else ""))
         o = _jl(s["opts"], {})
         mark = "" if scope is None or s["id"] in scope else " (context only)"
+        if not editor.needs_picture(pid, s):
+            mark += " (no camera: made without a picture, e.g. a chart drawn by code -- leave it)"
         dp = o.get("dp") or {}
         lines.append(f"{i}. id {s['id']}{mark} [{s['framing'] or '?'} {s['make']} {s['seconds']}s"
                      + (f" camera {o['camera']}" if o.get("camera") else "") + f"] {s['title']}: "
@@ -269,7 +271,8 @@ def _apply_shots(pid: str, out: dict, scope: set | None) -> list[str]:
     for e in out.get("shots") or []:
         sid = str(e.get("shot_id") or "")
         s = db.one("SELECT * FROM shots WHERE id=? AND project_id=?", (sid, pid))
-        if s is None or scope is not None and sid not in scope or s["scene_id"] in locked:
+        if s is None or scope is not None and sid not in scope or s["scene_id"] in locked \
+                or not editor.needs_picture(pid, s):
             continue
         o = _jl(s["opts"], {})
         note = str(e.get("camera") or "").strip()[:400]
@@ -379,7 +382,12 @@ async def direct(pid: str, user, note: str, shot_ids: list[str] | None = None) -
                 did.append("two-shot redrawn (and the close-ups cut from it)")
             changed = [s for s in changed if _cam(db.one("SELECT opts FROM shots WHERE id=?", (s,))) is None]
     # Shots on no fixed camera whose framing or camera note changed get a new picture.
-    loose = [s for s in changed if _cam(db.one("SELECT opts FROM shots WHERE id=?", (s,))) is None]
+    # Only shots whose video is made FROM their picture: a chart (make "graphic") is drawn by
+    # code from its numbers -- 2026-11-29 the director "reframed" 4 charts and they got
+    # AI-drawn fake charts as pictures (the video was unaffected, the GPU time was not).
+    loose = [s for s in changed
+             if (row := db.one("SELECT * FROM shots WHERE id=?", (s,))) is not None
+             and _cam(row) is None and editor.needs_picture(pid, row)]
     if loose:
         await editor._t_draw(user, {"project_id": pid, "shot_ids": loose, "redraw": True}, "")
         did.append(f"{len(loose)} shot(s) redrawn with new framing")
