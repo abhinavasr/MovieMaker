@@ -44,6 +44,9 @@ class Config:
     TTS_URL = _s("STUDIO_TTS_URL", "http://tts:8097").rstrip("/")
     # Burmese speech: VoxCPM2 in its own container (`tts-my` in compose), same contract.
     TTS_MY_URL = _s("STUDIO_TTS_MY_URL", "http://tts-my:8098").rstrip("/")
+    # Higgs TTS 3: cloned character voices in English and Hindi, with emotion (2026-11-30).
+    # Empty = off (clones go to VoxCPM2 / Qwen as before).
+    TTS_HIGGS_URL = _s("STUDIO_TTS_HIGGS_URL", "http://tts-higgs:8099").rstrip("/")
     # Sanskrit śloka chant: the Vāgdhenu API (~/vagdhenu, its own stack), reached over
     # its compose network as an external network. Its key is the stack's own.
     VAGDHENU_URL = _s("STUDIO_VAGDHENU_URL", "http://vagdhenu-tts:8095").rstrip("/")

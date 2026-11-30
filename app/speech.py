@@ -34,11 +34,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import tempfile
 from pathlib import Path
 
 import httpx
+
+log = logging.getLogger("studio.speech")
 from fastapi import HTTPException
 
 from app import auth, db, gpuqueue, service
@@ -145,7 +148,21 @@ def uses_voxcpm(language: str, voice: str | None = None, instruct: str | None = 
     return language == HINDI and voice == "clone"
 
 
+def uses_higgs(language: str, voice: str | None = None) -> bool:
+    """Higgs TTS 3 for every cloned voice except Burmese (VoxCPM2 won that bake-off) and
+    Sanskrit chant: the person chose it after listening, 2026-11-30 ("higgs is best!", "even
+    hindi was good by higgs")."""
+    return bool(cfg.TTS_HIGGS_URL) and voice == "clone" and language not in (BURMESE, SANSKRIT)
+
+
 def engine_url(language: str, voice: str | None = None, instruct: str | None = None) -> str:
+    if uses_higgs(language, voice):
+        return cfg.TTS_HIGGS_URL
+    return cfg.TTS_MY_URL if uses_voxcpm(language, voice, instruct) else cfg.TTS_URL
+
+
+def fallback_url(language: str, voice: str | None = None, instruct: str | None = None) -> str:
+    """Where a line goes when Higgs fails: the engines used before it."""
     return cfg.TTS_MY_URL if uses_voxcpm(language, voice, instruct) else cfg.TTS_URL
 
 
@@ -517,15 +534,18 @@ _kept = {"on": False}
 
 
 async def unload_kept() -> None:
-    """Hand the card back after a batch (VoxCPM2 kept its model between lines)."""
+    """Hand the card back after a batch (VoxCPM2 or Higgs kept its model between lines)."""
     if not _kept["on"]:
         return
     _kept["on"] = False
-    try:
-        async with httpx.AsyncClient(timeout=30.0) as client:
-            await client.post(f"{cfg.TTS_MY_URL}/unload")
-    except httpx.HTTPError:
-        pass                              # the engine's own sweeper unloads within a minute
+    for url in (cfg.TTS_MY_URL, cfg.TTS_HIGGS_URL):
+        if not url:
+            continue
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                await client.post(f"{url}/unload")
+        except httpx.HTTPError:
+            pass                          # the engine's own sweeper unloads within a minute
 
 
 async def run(row) -> None:
@@ -539,7 +559,7 @@ async def run(row) -> None:
     url = cfg.TTS_URL if voice == "design" else engine_url(language, voice, instruct)
     # VoxCPM2 can keep its model loaded when the next queued line goes to it too (one
     # load per batch instead of one per line); after the last it unloads as before.
-    keep = url == cfg.TTS_MY_URL and _next_uses(url, speech_id)
+    keep = url in (cfg.TTS_MY_URL, cfg.TTS_HIGGS_URL) and _next_uses(url, speech_id)
     if keep:
         _kept["on"] = True
     try:
@@ -550,24 +570,37 @@ async def run(row) -> None:
                     "text": text, "instruct": instruct, "language": language,
                     "seed": p.get("seed")})
             elif ref_wav is not None:
-                data = {"text": text, "language": tag, "mode": p.get("match") or "style"}
-                if keep:
-                    data["keep"] = "true"
-                for k in ("temperature", "seed"):
-                    if p.get(k) is not None:
-                        data[k] = str(p[k])
-                if ref_text:
-                    data["reference_text"] = ref_text
-                if url == cfg.TTS_MY_URL and instruct:
-                    # Directed clone: VoxCPM2 makes two takes and keeps the liveliest.
-                    data["takes"] = str(p.get("best_of") or 2)
-                    if p.get("beats"):
-                        data["beats"] = json.dumps(p["beats"])
-                    else:
-                        data["instruct"] = instruct
-                resp = await client.post(
-                    f"{url}/clone", data=data,
-                    files={"reference_audio": ("reference.wav", ref_wav, "audio/wav")})
+                async def post_clone(to: str):
+                    data = {"text": text, "language": tag, "mode": p.get("match") or "style"}
+                    if keep and to == url:
+                        data["keep"] = "true"
+                    for k in ("temperature", "seed"):
+                        if p.get(k) is not None:
+                            data[k] = str(p[k])
+                    if ref_text:
+                        data["reference_text"] = ref_text
+                    if to == cfg.TTS_HIGGS_URL or (to == cfg.TTS_MY_URL and instruct):
+                        # Directed clone: two takes, the liveliest kept in the voice's range.
+                        data["takes"] = str(p.get("best_of") or 2)
+                        if p.get("beats"):
+                            data["beats"] = json.dumps(p["beats"])
+                        elif instruct:
+                            data["instruct"] = instruct
+                    return await client.post(
+                        f"{to}/clone", data=data,
+                        files={"reference_audio": ("reference.wav", ref_wav, "audio/wav")})
+                try:
+                    resp = await post_clone(url)
+                    failed = resp.status_code >= 500 and resp.status_code != 503
+                except httpx.HTTPError as exc:
+                    resp, failed = None, exc
+                if failed and url == cfg.TTS_HIGGS_URL:
+                    # Never lose a line to Higgs: the engines used before it take over.
+                    log.warning("Higgs failed for %s (%s); voicing it on the previous engine",
+                                speech_id, failed if resp is None else resp.text[:200])
+                    resp = await post_clone(fallback_url(language, voice, instruct))
+                elif resp is None:
+                    raise failed
             else:
                 resp = await client.post(f"{url}/speak", json={
                     "text": text, "speaker": voice, "language": tag,

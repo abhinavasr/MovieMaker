@@ -178,6 +178,9 @@ def _studio_rendering() -> bool:
     return bool(row and row["n"])
 
 
+HIGGS_SPEECH_MB = 11500      # Higgs TTS 3: ~9.1 GB peak measured in the bake-off, plus headroom
+
+
 def _need_mb(kind: str, row_id: str, job_kind) -> int | None:
     """A per-job VRAM need where it differs from the table's NEED_MB."""
     if job_kind == "style_train":
@@ -185,6 +188,8 @@ def _need_mb(kind: str, row_id: str, job_kind) -> int | None:
     if kind == "speech":
         row = db.one("SELECT language, voice, instruct FROM speech WHERE id=?", (row_id,))
         from app import speech
+        if row and speech.uses_higgs(row["language"], row["voice"]):
+            return HIGGS_SPEECH_MB
         if row and speech.uses_voxcpm(row["language"], row["voice"], row["instruct"]):
             return BURMESE_SPEECH_MB
         if row and row["language"] == speech.SANSKRIT:
