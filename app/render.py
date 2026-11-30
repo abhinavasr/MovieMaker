@@ -375,6 +375,11 @@ def fitted(path, params: dict) -> bytes:
 async def _render_shot(project_id: str, shot, assets: dict, params: dict,
                        report) -> Path:
     """One clip. Returns the file it was written to."""
+    if shot.get("make") in ("footage", "photo"):
+        # The person's own video or photo: cut and sized on the CPU (app/footage.py).
+        from app import footage
+        await report(10, "preparing your footage")
+        return await asyncio.to_thread(footage.conform_now, project_id, shot)
     if shot.get("make") == "graphic":
         # An animated chart, drawn by code on the CPU (app/charts.py): no WIS, no GPU.
         from app import charts

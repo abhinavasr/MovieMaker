@@ -23,7 +23,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                PlainTextResponse, RedirectResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from app import (agent, agentfiles, auth, batiyao, editor, db, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
+from app import (agent, agentfiles, auth, batiyao, editor, db, footage, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
                  voices, wis)
 from app.config import cfg
 
@@ -56,7 +56,7 @@ async def lifespan(app: FastAPI):
     gpuqueue.register("voice_jobs", voices.run)
     gpu_task = asyncio.create_task(gpuqueue.worker())
     asyncio.create_task(_reap_loop())
-    agent_tasks = [asyncio.create_task(editor.pending_loop())]
+    agent_tasks = [asyncio.create_task(editor.pending_loop()), asyncio.create_task(footage.worker())]
     if cfg.AGENT_WORKER:
         agent_tasks += [asyncio.create_task(agent.worker()), asyncio.create_task(agent.monitor()),
                         asyncio.create_task(podcast.worker())]
@@ -130,6 +130,7 @@ app.include_router(agent.router)
 app.include_router(editor.router)
 app.include_router(batiyao.router)
 app.include_router(podcast.router)
+app.include_router(footage.router)
 
 
 async def _reap_loop() -> None:

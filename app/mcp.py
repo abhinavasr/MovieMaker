@@ -48,6 +48,12 @@ show the person the pictures and let them choose (choose_looks; their own pictur
 draw_scene_pictures -> render_video. Nothing is made with a character before their look is \
 chosen. edit_picture changes part of a picture and keeps the rest.
 
+THE PERSON'S OWN FOOTAGE: for a video made from their own videos and photos (a trip, an event, a \
+highlight reel), put the files in with add_footage (public URLs) or send them to the editor's \
+Footage tab (editor_url, files up to 2 GB); the studio watches them. Call footage for what it found \
+and its suggested length, shape and pace; ask ONE short round (length, music: their song / write \
+one / none, what to focus on), then make_cut. Fix single shots with swap_footage.
+
 PODCASTS: for a podcast, debate, interview or two-person discussion episode, call make_podcast \
 (it researches the web, fact-checks, writes the script and builds an editor production with \
 InfiniteTalk talking shots). If the person gave only a broad subject, ask ONE round of short \
@@ -1322,6 +1328,43 @@ def _tool(name, title, description, handler, properties=None, required=(), *,
     }
 
 
+async def _footage(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    return await editor._t_footage(user, args, base)
+
+
+async def _add_footage(user, args, base):
+    """The person's own videos, photos or a song, by public URL (up to 20 at a time)."""
+    from app import editor, footage
+    project = editor.production(user, str(args.get("project_id") or ""))
+    urls = args.get("urls")
+    if not isinstance(urls, list) or not urls or len(urls) > 20:
+        raise HTTPException(400, "urls must be a list of 1-20 public http(s) links")
+    added = []
+    for u in urls:
+        name, mime, data = await _fetch_public(str(u), 500 * 1024 * 1024)
+        added.append(footage.add_bytes(project["id"], user, name, mime, data))
+    return {"added": added, "note": "Each file is prepared and watched by the studio (about a "
+            "minute per few clips); check footage for status, then make_cut. Larger files (up to "
+            "2 GB) go in through the editor's Footage tab.",
+            "editor_url": f"{base}/edit/{project['id']}?view=footage"}
+
+
+async def _make_cut(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    out = await editor._t_make_cut(user, args, base)
+    out["editor_url"] = f"{base}/edit/{args['project_id']}?view=footage"
+    return out
+
+
+async def _swap_footage(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    return await editor._t_swap_footage(user, args, base)
+
+
 TOOLS = [
     _tool("list_projects", "List projects",
           "List the signed-in person's video projects, newest first, with each one's mode "
@@ -1393,6 +1436,43 @@ TOOLS = [
                                       "and gives the cleanest detail. Applies to the next "
                                       "render."}},
           ["project_id"]),
+    _tool("add_footage", "Add the person's own videos and photos",
+          "Add the person's OWN footage -- videos, photos, or a song -- to a production (made with "
+          "create_project + the editor, or any storyboard project) by public URL, for a video cut "
+          "from their footage with make_cut. The studio prepares and watches each file: the moments "
+          "in every video, what is in them, quality and interest. Up to 20 URLs, 500 MB each here "
+          "(the editor's Footage tab takes 2 GB files, uploaded in pieces).",
+          _add_footage, {"project_id": {"type": "string"},
+                         "urls": {"type": "array", "items": {"type": "string"}}},
+          ["project_id", "urls"]),
+    _tool("footage", "See the person's footage",
+          "What the studio found in the person's own footage in a production: each file's status, "
+          "its moments (V<n>.<k>) and photos (P<n>) with descriptions and scores, the studio's "
+          "suggested length / shape / pace with the reasons, and the state of the cut.",
+          _footage, {"project_id": {"type": "string"}}, ["project_id"], read_only=True),
+    _tool("make_cut", "Cut the person's footage to music",
+          "Make a video from the person's own footage: the best moments, every cut on the beat. "
+          "music: song (their uploaded song), write (the studio writes one to fit; mood optional) or "
+          "none (the clips' own sound). seconds: 15, 30, 60, \"song\" or \"auto\" (the suggestion). "
+          "REPLACES the production's shots. Ask the person their choices first (one short round, "
+          "with the suggestions from `footage`); poll `footage` for the cut, then export with "
+          "render_video or send them to editor_url.",
+          _make_cut, {"project_id": {"type": "string"}, "brief": {"type": "string"},
+                      "seconds": {"type": "string", "description": "15, 30, 60, song or auto"},
+                      "pace": {"type": "string", "enum": ["auto", "calm", "upbeat", "energetic"]},
+                      "music": {"type": "string", "enum": ["song", "write", "none"]},
+                      "song_id": {"type": "string"}, "mood": {"type": "string"},
+                      "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1"]},
+                      "keep_sound": {"type": "boolean"}}, ["project_id"]),
+    _tool("swap_footage", "Change one shot of a footage cut",
+          "Change one shot made from the person's footage: another moment (item V<n>.<k> or P<n>; "
+          "if it is already in another shot the two trade), the part used (in/out seconds), the "
+          "photo's movement, framing {x 0-100, fit} or the clip's own sound.",
+          _swap_footage, {"project_id": {"type": "string"}, "shot_id": {"type": "string"},
+                          "item": {"type": "string"}, "in": {"type": "number"}, "out": {"type": "number"},
+                          "move": {"type": "string", "enum": ["in", "out", "left", "right", "still"]},
+                          "sound": {"type": "boolean"}, "seconds": {"type": "number"},
+                          "frame": {"type": "object"}}, ["project_id", "shot_id"]),
     _tool("add_media", "Add pictures or audio by URL",
           "Add pictures (PNG/JPEG/WebP) or audio to a project from public http(s) URLs, in "
           "order. In a storyboard each picture becomes a scene; in a single clip each is a "

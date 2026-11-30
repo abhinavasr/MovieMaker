@@ -23,7 +23,7 @@
     {make: "restyle", icon: "🎨", title: "Change a video's look", what: "Change outfits, objects, weather, light, setting or style; the motion, camera and sound stay. The shot's picture is a frame of the video with the change (🖼 Pictures).", needs: "the video, and what changes", model: "Viggle Remake (edit)"},
     {make: "graphic", icon: "📊", title: "Show the numbers as a chart", what: "An animated chart of numbers from the research (bars grow, figures count up), drawn exactly, with its source; the speaker's voice plays over it.", needs: "the chart's numbers (the assistant or a podcast fills them in)", model: "drawn by the studio — no GPU"},
   ];
-  const ICON = Object.fromEntries(USES.map((u) => [u.make, u.icon]));
+  const ICON = {...Object.fromEntries(USES.map((u) => [u.make, u.icon])), footage: "🎥", photo: "🖼"};
   // Picture models (2026-11-24: "I should be able to choose models; sometimes the default
   // model may not be generating the correct image").
   const IMG_MODELS = [["", "Auto (the usual one)"], ["flux-2-klein-9b", "FLUX.2 klein — fast"],
@@ -34,7 +34,8 @@
     lipsync: ["Speaks / sings", USES[2].what], longtalk: ["Talks / sings long", USES[3].what],
     talk2: ["Two people talk", USES[4].what], motion: ["Copies motion", USES[5].what],
     recast: ["Recast", USES[6].what], restyle: ["New look", USES[7].what],
-    graphic: ["Chart", USES[8].what]};
+    graphic: ["Chart", USES[8].what], footage: ["Your footage", "A part of one of your videos"],
+    photo: ["Your photo", "One of your photos, with a slow pan or zoom"]};
   const FRAMING = {"": "—", EWS: "Extreme wide", WS: "Wide", MS: "Medium", MCU: "Medium close-up", CU: "Close-up", ECU: "Extreme close-up", OTS: "Over the shoulder", POV: "Point of view", "2S": "Two-shot", INSERT: "Insert"};
 
   let S = null, sig = "", view = "storyboard", tab = "shot", scope = "shot";
@@ -60,6 +61,7 @@
 
   // ------------------------------------------------------------------ load
   let timer = null;
+  let firstLoad = true;
   async function load(force) {
     clearTimeout(timer);
     try {
@@ -69,6 +71,8 @@
       const s2 = JSON.stringify({...st, now: 0, deleted_on: 0, days_left: 0}).replace(/\/\d{9,11}\/[0-9a-f]{12,}\//g, "/~/");
       const changed = s2 !== sig;
       S = st; sig = s2;
+      if (firstLoad) { firstLoad = false; const want = new URLSearchParams(location.search).get("view");
+        if (want === "footage" || (S.format === "footage" && !S.shots.length) || (S.footage?.items.length && !S.shots.length)) { view = "footage"; setTimeout(() => setView("footage"), 0); } }
       if (!sel.scene || !sceneById(sel.scene)) sel.scene = S.scenes[0]?.id || null;
       if (sel.shot && !shotById(sel.shot)) sel.shot = null;
       if (!sel.shot) sel.shot = sceneShots(sel.scene)[0]?.id || null;
@@ -76,7 +80,7 @@
       if (changed || force) paint();
       else { paintRender(); paintStopAI(); if (S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status)))) { if (!Player.playing && view !== "assets") paintStage(); if (!typing()) paintInspector(); } }
     } catch (e) { console.warn(e); }
-    const busy = S && (["running", "queued"].includes(S.status) || S.shots.some((s) => s.auto) || S.clips.some((c) => c.status === "pending" || (c.status === "script" && c.auto)) || S.export.status === "running" || S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status))));
+    const busy = S && (Object.keys(FO.up).length || S.footage?.items.some((i) => ["preparing", "analysing", "watching"].includes(i.status)) || ["queued", "music", "watching", "planning", "applying"].includes(S.footage?.cut?.status) || S.shots.some((s) => ["footage", "photo"].includes(s.make) && s.status === "pending") || ["running", "queued"].includes(S.status) || S.shots.some((s) => s.auto) || S.clips.some((c) => c.status === "pending" || (c.status === "script" && c.auto)) || S.export.status === "running" || S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status))));
     timer = setTimeout(load, busy ? 2000 : 6000);
   }
 
@@ -142,11 +146,14 @@
     if (document.activeElement !== $("aspect")) $("aspect").value = S.aspect;
     paintStory(); paintScenes(); paintRefs(); paintRender(); paintStopAI(); paintProgress();
     if (view === "assets") paintAssets();
+    else if (view === "footage") paintFootage();
     else { paintCrumbs(); if (!Player.playing) paintStage(); paintStrip(); }
     paintTimeline();
     if (!typing()) paintInspector();
     const n = S.proposals.length; $("prop-n").hidden = !n; $("prop-n").textContent = n;
     paintPropbar();
+    if (S.format === "footage" || S.footage?.items.length) paintScope();
+    ED.classList.toggle("own-footage", S.format === "footage");
     $("applies").checked = S.agent_applies;
     if ($("wait-cast")) $("wait-cast").checked = S.wait_for_cast;
     if ($("refs-approve")) $("refs-approve").hidden = !(S.wait_for_cast && S.refs.some((r) => r.kind === "character" && r.approved === false));
@@ -162,9 +169,11 @@
   function setView(v) {
     view = v;
     document.querySelectorAll(".ed-views button").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
-    $("v-storyboard").style.display = v === "assets" ? "none" : "contents";
+    $("v-storyboard").style.display = v === "assets" || v === "footage" ? "none" : "contents";
     $("v-assets").hidden = v !== "assets";
-    $("tl").style.display = v === "assets" ? "none" : "";
+    $("v-footage").hidden = v !== "footage";
+    $("tl").style.display = v === "assets" || v === "footage" ? "none" : "";
+    if (v === "footage") FO.form = null;
     if (v === "timeline") { $("v-storyboard").querySelector(".ed-strip").style.display = "none"; }
     else $("v-storyboard").querySelector(".ed-strip").style.display = "";
     $("tl-title").textContent = v === "timeline" ? "Film timeline" : "Scene timeline";
@@ -635,8 +644,10 @@
     }
     const making = S.proposals.find((p) => p.shot_id === sh.id && p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status)));
     const busy = ["running", "pending"].includes(sh.status) && ["running", "queued"].includes(S.status);
-    const mk = `<span class="ed-badge">${ICON[sh.make]} ${MAKE[sh.make][0]}${sh.framing ? " · " + sh.framing : ""} · ${sh.seconds}s</span>`;
-    const state = sh.status === "done" ? "clip ready" : sh.status === "stale" ? "changed since rendered" : sh.status === "failed" ? "failed" : sh.clip ? "" : "not rendered";
+    const mk = `<span class="ed-badge">${ICON[sh.make]} ${MAKE[sh.make][0]}${sh.framing ? " · " + sh.framing : ""} · ${Number.isInteger(+sh.seconds) ? sh.seconds : (+sh.seconds).toFixed(1)}s</span>`;
+    const own = ["footage", "photo"].includes(sh.make);
+    const state = own ? (sh.status === "done" ? "" : sh.status === "failed" ? "could not be prepared" : "⏳ preparing your footage")
+      : sh.status === "done" ? "clip ready" : sh.status === "stale" ? "changed since rendered" : sh.status === "failed" ? "failed" : sh.clip ? "" : "not rendered";
     if (sh.clip && Player.mode !== "stage-img") {
       const snd = soundUnder(sh);
       st.innerHTML = `<div class="ed-frame" id="frame"><video id="stage-v" src="${esc(sh.clip)}" playsinline preload="auto" muted></video></div>${mk}<span class="ed-badge r">${esc(state)}</span>`
@@ -647,12 +658,12 @@
       if ($("give-sound")) $("give-sound").onclick = () => { setTab("shot"); $("pane-shot").scrollTop = 0; document.querySelector(".ed-silent")?.scrollIntoView({block: "start"}); };
     } else if (sh.picture) {
       const snd = soundUnder(sh);
-      st.innerHTML = `<div class="ed-frame" id="frame"><img id="stage-i" src="${esc(sh.picture)}" alt="" class="${Player.playing ? "kb" : ""}"></div>${mk}<span class="ed-badge r">${esc(state)}</span><button class="ed-btn sm ed-stage-edit" id="stage-edit" type="button" title="Change something in this picture and keep the rest">✏️ Edit picture</button>`
+      st.innerHTML = `<div class="ed-frame" id="frame"><img id="stage-i" src="${esc(sh.picture)}" alt="" class="${Player.playing ? "kb" : ""}"></div>${mk}${state ? `<span class="ed-badge r">${esc(state)}</span>` : ""}${own ? "" : `<button class="ed-btn sm ed-stage-edit" id="stage-edit" type="button" title="Change something in this picture and keep the rest">✏️ Edit picture</button>`}`
         + (snd.tracks.length || !["animate", "motion"].includes(sh.make) ? (snd.tracks.length ? `<span class="ed-sound">🔊 ${esc(snd.tracks.join(" · "))}</span>` : "")
            : `<span class="ed-sound none">🔇 No sound in this shot <button type="button" id="give-sound">Give it sound</button></span>`);
       fitFrame();
       if ($("give-sound")) $("give-sound").onclick = () => { setTab("shot"); $("pane-shot").scrollTop = 0; };
-      $("stage-edit").onclick = () => { setTab("shot"); genOpen = "edit"; paintInspector(); $("pane-shot").scrollTop = 0; setTimeout(() => $("g-edit")?.focus(), 50); };
+      if ($("stage-edit")) $("stage-edit").onclick = () => { setTab("shot"); genOpen = "edit"; paintInspector(); $("pane-shot").scrollTop = 0; setTimeout(() => $("g-edit")?.focus(), 50); };
     } else if (sh.start_from === "prev_last") {
       const prev = S.shots[S.shots.findIndex((x) => x.id === sh.id) - 1];
       st.innerHTML = `<div class="empty"><b>⛓ Opens on the last frame of the previous shot</b><span>Taken from “${esc(prev?.title || "the previous shot")}” when this shot renders, so the two flow as one take.</span>
@@ -746,7 +757,7 @@
     $("strip").innerHTML = shots.map((s, i) => `<div class="ed-card ${s.id === sel.shot ? "on" : ""}" data-shot="${s.id}" draggable="true" title="Drag to reorder, or onto a scene on the left to move it there">
       ${s.start_from === "prev_last" ? `<span class="chain" title="Opens on the previous shot's last frame">⛓ continues</span>` : ""}
       <div class="th">${s.picture ? `<img src="${esc(s.picture)}" alt="" loading="lazy">` : s.start_from === "prev_last" ? "" : "no picture"}</div>
-      <span class="mk" title="${MAKE[s.make][0]}">${ICON[s.make]} ${s.seconds}s</span>
+      <span class="mk" title="${MAKE[s.make][0]}">${ICON[s.make]} ${Number.isInteger(+s.seconds) ? s.seconds : (+s.seconds).toFixed(1)}s</span>
       ${(() => { const b = s.auto ? {continuity: "🔗 checking continuity", refs: "⏳ characters & places", looks: "⚠ choose the characters", picture: "🖼 making picture", render: s.start_from === "prev_last" ? "⛓ after previous" : "⏳ to render"}[s.auto] : {done: "● clip", running: "⏳ rendering", failed: "failed", stale: "changed"}[s.status] || (s.status === "pending" && ["running", "queued"].includes(S.status) ? "queued" : ""); return b ? `<span class="st ${s.auto ? "running" : esc(s.status)}">${b}</span>` : ""; })()}
       <div class="m"><b>Shot ${String(i + 1).padStart(2, "0")}</b><span class="f">${esc(s.framing)}</span><span>${esc(s.title || s.prompt || "untitled")}</span></div></div>`).join("")
       + `<button class="ed-card add" id="add-shot" type="button" title="Add a shot" aria-label="Add a shot">＋</button>`;
@@ -1063,10 +1074,22 @@
     const pane = $("pane-shot"), sh = shotById(sel.shot), c = clipById(sel.clip), sc = sceneById(sel.scene);
     let html = proposalsHtml();
     if (c) html += clipInspector(c);
-    if (sh) html += shotInspector(sh);
+    const own = sh && ["footage", "photo"].includes(sh.make);
+    if (!sh && S.format === "footage" && !S.shots.length) {
+      pane.innerHTML = html + `<div class="ed-group fo-guide"><h3>How it works</h3><ol>
+        <li><b>Add your footage</b> on the Footage tab: videos, photos, and a song if you have one.</li>
+        <li>The studio <b>watches every clip</b>: it finds the moments, what is in them and how good they are.</li>
+        <li><b>Make the cut</b>: the best moments are cut on the beat of the music, in the shape you choose.</li>
+        <li>Click any shot to <b>swap the moment</b>, change the part used, or the framing. The assistant can do it for you too.</li></ol>
+        <button class="ed-btn sm" id="fo-guide-go" type="button">🎞 Go to your footage</button></div>`;
+      $("fo-guide-go").onclick = () => setView("footage");
+      return;
+    }
+    if (sh) html += own ? footageInspector(sh) : shotInspector(sh);
     else if (sc) html += sceneInspector(sc);
     pane.innerHTML = html;
     wireInspector(sh, c, sc);
+    if (own) wireFootage(sh);
   }
 
   function sceneInspector(sc) {
@@ -1459,6 +1482,274 @@
     v.querySelectorAll("[data-aclip]").forEach((d) => d.onclick = () => { sel.clip = d.dataset.aclip; const c = clipById(sel.clip); const sh = S.shots.find((s) => c.start_s >= s.start && c.start_s < s.start + s.seconds); if (sh) { sel.shot = sh.id; sel.scene = sh.scene_id; } setView("storyboard"); setTab("shot"); });
   }
 
+  // ------------------------------------------------------------------ your footage (2026-11-30)
+  // "add a capability of user to share X number of video and photos, and we should be able to
+  // leverage the local AI to think on the clips (with duration) that will be best" -- and "help
+  // user both from assistant and the video sections to pick the right options". Every choice
+  // shows the studio's suggestion and why; the assistant can be asked at any point.
+  const FO = {queue: [], active: 0, up: {}, form: null, open: null};
+  const foSecs = (s) => s == null ? "" : s >= 60 ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}` : `${(+s).toFixed(s < 10 ? 1 : 0)} s`;
+  const foMB = (b) => b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(2) + " GB" : Math.max(1, Math.round(b / 1024 ** 2)) + " MB";
+  const FO_STATUS = {uploading: "Uploading", preparing: "Preparing", analysing: "Finding the shots", watching: "Being watched", ready: "Ready", failed: "Could not be used"};
+  const MOODS = ["Uplifting pop", "Cinematic and emotional", "Calm acoustic", "Energetic electronic", "Festive Indian", "Lo-fi chill", "Romantic piano"];
+  function foDefaults() {
+    const F = S.footage, rec = F.recommend || {}, cut = F.cut || {}, set = cut.settings || {};
+    const songs = F.items.filter((i) => i.kind === "music" && i.status !== "failed");
+    return {brief: set.brief || S.story || "", length: set.length ?? "auto", pace: set.pace || "auto",
+      music: set.music?.kind && (set.music.kind !== "song" || songs.some((x) => x.id === set.music.media)) ? set.music.kind : (songs.length ? "song" : "write"),
+      song: set.music?.media || songs[0]?.id || null, mood: set.music?.mood || "", aspect: S.aspect,
+      keep_sound: !!set.keep_sound};
+  }
+  function foChips(name, opts, cur, recKey) {
+    return `<div class="fo-chips" role="radiogroup" data-fo="${name}">${opts.map(([v, t, sub]) => `<button type="button" role="radio" aria-checked="${String(v) === String(cur)}" class="fo-chip ${String(v) === String(cur) ? "on" : ""}" data-v="${esc(v)}">${esc(t)}${String(v) === String(recKey) ? ` <span class="rec" title="Suggested for your footage">★</span>` : ""}${sub ? `<small>${esc(sub)}</small>` : ""}</button>`).join("")}</div>`;
+  }
+  function paintFootage() {
+    const v = $("v-footage");
+    if (!S || !S.footage) return;
+    if (typing() || (v.contains(document.activeElement) && ["TEXTAREA", "INPUT", "SELECT"].includes(document.activeElement.tagName))) { foPaintCards(); return; }
+    const F = S.footage, rec = F.recommend, cut = F.cut || {};
+    if (!FO.form) FO.form = foDefaults();
+    const f = FO.form;
+    f.touched = f.touched || {};
+    if (!f.touched.music && f.music === "write" && F.items.some((i) => i.kind === "music" && i.status !== "failed")) {
+      // A song arrived after the panel was drawn and they have not chosen yet: use it.
+      f.music = "song"; f.song = F.items.find((i) => i.kind === "music" && i.status !== "failed").id;
+    }
+    const vids = F.items.filter((i) => i.kind === "video"), pics = F.items.filter((i) => i.kind === "photo"), songs = F.items.filter((i) => i.kind === "music");
+    const busy = F.items.filter((i) => ["uploading", "preparing", "analysing", "watching"].includes(i.status)).length + Object.keys(FO.up).length;
+    const running = ["queued", "music", "watching", "planning", "applying"].includes(cut.status);
+    const total = vids.reduce((a, i) => a + (i.seconds || 0), 0);
+    const lenOpts = [[15, "15 s"], [30, "30 s"], [60, "60 s"]].concat(f.music === "song" ? [["song", "Whole song"]] : []);
+    const recLen = rec ? rec.length : null;
+    const paceOpts = [["auto", f.music === "none" ? "Automatic" : "Follow the music", "faster in the loud parts"], ["calm", "Calm", "a cut every 2 bars"], ["upbeat", "Upbeat", "a cut every bar"], ["energetic", "Energetic", "a cut every 2 beats"]];
+    const shapeOpts = [["9:16", "▯ 9:16", "Reels, Shorts, Stories"], ["16:9", "▭ 16:9", "YouTube, TV"], ["1:1", "□ 1:1", "feed posts"]];
+    v.innerHTML = `<div class="fo">
+      <div class="fo-main">
+        <div class="fo-head"><h2>Your footage</h2>${F.items.length ? `<button type="button" class="ed-btn sm gold fo-jump" id="fo-jump">${running ? "⏳ Cut in progress ↓" : cut.status === "done" ? "✓ Your cut ↓" : "✨ Make the cut ↓"}</button>` : ""}<span class="ed-note">${vids.length} video${vids.length === 1 ? "" : "s"}${total ? " · " + foSecs(total) : ""} · ${pics.length} photo${pics.length === 1 ? "" : "s"} · ${songs.length} song${songs.length === 1 ? "" : "s"}${busy ? ` · <b>${busy} being uploaded or watched</b>` : ""}</span></div>
+        <label class="fo-drop ${F.items.length ? "small" : ""}" id="fo-drop" tabindex="0">
+          <input type="file" id="fo-file" multiple accept="video/*,image/*,audio/*,.mov,.mp4,.m4v,.heic,.heif,.mp3,.m4a,.wav" hidden>
+          <span class="i">⤒</span><b>Add videos, photos or a song</b>
+          <span>Drop them here, or click to choose. Phone videos up to 2 GB each, up to ${F.limits.items} files.</span>
+          <small>Uploads carry on after a dropped connection; if you reload, pick the same files again and they continue where they stopped.</small>
+        </label>
+        <div class="fo-grid" id="fo-grid"></div>
+      </div>
+      <aside class="fo-side">
+        <div class="fo-card">
+          <h3>✨ Make the cut</h3>
+          <p class="ed-note">The studio has watched your clips and picks the best moments, then cuts them on the beat of the music. Everything it makes stays editable shot by shot.</p>
+          ${rec ? `<div class="fo-rec">Suggested for your footage: <b>${rec.length} s</b>, <b>${rec.aspect}</b>, <b>${rec.pace}</b> pace <span class="ed-note">— ${esc(rec.length_why)}; ${esc(rec.aspect_why)}.</span></div>` : ""}
+          <div class="fo-step"><span class="n">1</span><b>Music</b></div>
+          ${foChips("music", [["song", "♫ My song", songs.length ? "" : "upload it on the left"], ["write", "✨ Write one for me", "made to fit the length"], ["none", "🔈 No music", "keep the clips' sound"]], f.music)}
+          ${f.music === "song" ? (songs.length ? `<label class="ed-field">Which song<select id="fo-song">${songs.map((x) => `<option value="${x.id}" ${x.id === f.song ? "selected" : ""}>${esc(x.name)}${x.bpm ? ` · ${Math.round(x.bpm)} BPM · ${x.parts} parts` : x.status !== "ready" ? " · " + esc(x.message) : ""}</option>`).join("")}</select></label>` : `<div class="ed-note warn">Add a song with the box on the left (mp3, m4a, wav). Only use music you have the right to use.</div>`) : ""}
+          ${f.music === "write" ? `<label class="ed-field">What should it sound like? <span class="ed-note">(optional)</span><input id="fo-mood" value="${esc(f.mood)}" maxlength="200" placeholder="e.g. upbeat summer pop with guitar"></label><div class="fo-moods">${MOODS.map((m) => `<button type="button" class="fo-mood" data-mood="${esc(m)}">${esc(m)}</button>`).join("")}</div>` : ""}
+          <div class="fo-step"><span class="n">2</span><b>What is it about?</b></div>
+          <label class="ed-field"><textarea id="fo-brief" rows="3" maxlength="1500" placeholder="Who or what to focus on, and what to leave out. e.g. “Our Goa trip: the beach, the food, the four of us. Not the airport.”">${esc(f.brief)}</textarea></label>
+          <div class="fo-step"><span class="n">3</span><b>Length</b></div>
+          ${foChips("length", [["auto", "Suggested", rec ? rec.length + " s" : ""], ...lenOpts], f.length, null)}
+          <div class="fo-step"><span class="n">4</span><b>Pace</b></div>
+          ${foChips("pace", paceOpts, f.pace, rec && f.pace !== "auto" ? rec.pace : null)}
+          <div class="fo-step"><span class="n">5</span><b>Shape</b></div>
+          ${foChips("aspect", shapeOpts, f.aspect, rec ? rec.aspect : null)}
+          ${f.aspect === "9:16" && rec && rec.aspect === "16:9" ? `<div class="ed-note">Most of your videos are wide. In 9:16 each shot is cropped around its subject; shots with people at both sides are shown whole over a soft blurred fill.</div>` : ""}
+          ${f.music !== "none" ? `<label class="ed-switch fo-sound"><input type="checkbox" id="fo-keep" ${f.keep_sound ? "checked" : ""}> Keep the clips' own sound under the music</label>` : ""}
+          ${cut.status === "done" && !running ? `<div class="fo-done"><b>✓ ${esc(cut.title || "Your cut")}</b><span>${esc(cut.summary || "")}</span>${cut.note ? `<p>${esc(cut.note)}</p>` : ""}
+            <div class="row"><button class="ed-btn sm gold" id="fo-watch" type="button">▶ Watch it</button><button class="ed-btn sm" id="fo-again" type="button" title="Same choices, a different arrangement">↻ Another arrangement</button><button class="ed-btn sm outline" id="fo-export" type="button">⤓ Export</button></div></div>` : ""}
+          <div class="fo-go">${running ? `<div class="fo-run"><div class="t">⏳ ${esc(cut.stage || "Working")}</div><div class="bar live"><i style="width:30%"></i></div><button class="ed-btn sm danger" id="fo-stop" type="button">■ Stop</button></div>`
+            : `<button class="ed-btn gold" id="fo-make" type="button" ${vids.length + pics.length ? "" : "disabled"}>${cut.status === "done" ? "↻ Make a new cut" : "✨ Make the cut"}</button>
+               <div class="ed-note">${!(vids.length + pics.length) ? "Add your videos and photos first." : busy ? `It starts once your ${busy} file${busy === 1 ? " is" : "s are"} ready; you can press it now.` : S.shots.length && cut.status !== "done" ? "This replaces the shots in this production. Your footage stays." : cut.status === "done" ? "Replaces the current cut. Your changes to it are lost; your footage stays." : `Uses ${rec ? rec.items : 0} moments from your files.`}</div>`}
+          </div>
+          ${cut.status === "failed" ? `<div class="ed-note warn">The last cut stopped: ${esc(cut.error || "")}</div>` : ""}
+          <button class="fo-ask" id="fo-ask" type="button">💬 Not sure what to choose? Ask the assistant to look at your footage and suggest.</button>
+        </div>
+      </aside></div>`;
+    foPaintCards();
+    foWire();
+  }
+  function foPaintCards() {
+    const g = $("fo-grid"); if (!g) return;
+    const F = S.footage;
+    const local = Object.values(FO.up).filter((u) => !u.id || !F.items.some((i) => i.id === u.id));
+    g.innerHTML = local.map((u) => `<div class="fo-item up"><div class="th">⤒</div><div class="m"><b>${esc(u.name)}</b><span>Starting upload · ${foMB(u.size)}</span></div></div>`).join("") +
+      F.items.map((i) => {
+        const u = Object.values(FO.up).find((x) => x.id === i.id);
+        const got = u ? u.sent : i.received;
+        const pct = i.status === "uploading" ? Math.round(100 * got / Math.max(1, i.size)) : null;
+        const strong = i.kind === "video" ? (i.moments || []).filter((m) => (m.quality ?? 5) >= 5 && (m.interest ?? 5) >= 5).length : null;
+        const meta = i.kind === "video" ? `${foSecs(i.seconds)}${i.width ? ` · ${i.width}×${i.height}` : ""}${i.moments?.length ? ` · ${i.moments.length} moments${strong != null && i.status === "ready" ? `, ${strong} strong` : ""}` : ""}`
+          : i.kind === "photo" ? `photo${i.quality != null && i.status === "ready" ? ` · quality ${i.quality}/10 · interest ${i.interest}/10` : ""}${i.same_as ? ` · like P${i.same_as}` : ""}`
+          : `song${i.seconds ? " · " + foSecs(i.seconds) : ""}${i.bpm ? ` · ${Math.round(i.bpm)} BPM · ${i.parts} parts` : ""}`;
+        const st = i.status === "uploading" ? (u ? `Uploading ${pct}% · ${foMB(got)} of ${foMB(i.size)}` : `Upload paused at ${pct}% — pick the file again to continue`)
+          : i.status === "failed" ? `⚠ ${i.error || "Could not be used"}` : i.status === "ready" ? "" : i.message || FO_STATUS[i.status];
+        return `<div class="fo-item ${i.status} ${i.use}" data-fitem="${i.id}" tabindex="0" title="${i.kind === "music" ? "Your song" : "Open to see what the studio found"}">
+          <div class="th">${i.thumb ? `<img src="${esc(i.thumb)}" alt="" loading="lazy">` : ({video: "🎬", photo: "🖼", music: "♫"}[i.kind])}<span class="k">${i.kind === "video" ? "V" + i.n : i.kind === "photo" ? "P" + i.n : "♫"}</span>${i.use === "must" ? `<span class="star" title="Always used">★</span>` : ""}</div>
+          <div class="m"><b>${esc(i.name)}</b><span>${esc(meta)}</span>${st ? `<span class="st">${esc(st)}</span>` : ""}${i.what ? `<span class="w">${esc(i.what)}</span>` : ""}
+            ${pct != null ? `<div class="bar"><i style="width:${pct}%"></i></div>` : ["preparing", "analysing", "watching"].includes(i.status) ? `<div class="bar live"><i style="width:35%"></i></div>` : ""}</div>
+          <div class="acts">${i.kind !== "music" && i.status === "ready" ? `<select data-fuse="${i.id}" aria-label="Use in the cut" title="Use in the cut"><option value="auto" ${i.use === "auto" ? "selected" : ""}>Studio decides</option><option value="must" ${i.use === "must" ? "selected" : ""}>★ Always use</option><option value="never" ${i.use === "never" ? "selected" : ""}>Leave out</option></select>` : ""}<button type="button" class="x" data-fdel="${i.id}" aria-label="Remove ${esc(i.name)}" title="Remove">✕</button></div></div>`;
+      }).join("") || `<div class="ed-note" style="padding:8px">Nothing here yet.</div>`;
+  }
+  function foWire() {
+    const v = $("v-footage"), f = FO.form;
+    const drop = $("fo-drop");
+    $("fo-file").onchange = (e) => { foUpload([...e.target.files]); e.target.value = ""; };
+    ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+    ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+    drop.addEventListener("drop", (e) => foUpload([...e.dataTransfer.files]));
+    drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("fo-file").click(); } });
+    v.querySelectorAll("[data-fo]").forEach((g) => g.onclick = (e) => { const b = e.target.closest("[data-v]"); if (!b) return;
+      let val = b.dataset.v; if (["15", "30", "60"].includes(val)) val = +val; f[g.dataset.fo] = val; f.touched[g.dataset.fo] = true;
+      if (g.dataset.fo === "music" && val === "song" && !(f.length !== "song")) f.length = "auto";
+      if (g.dataset.fo === "music" && val !== "song" && f.length === "song") f.length = "auto";
+      paintFootage(); });
+    if ($("fo-song")) $("fo-song").onchange = (e) => { f.song = e.target.value; };
+    if ($("fo-mood")) $("fo-mood").oninput = (e) => { f.mood = e.target.value; };
+    v.querySelectorAll("[data-mood]").forEach((b) => b.onclick = () => { f.mood = b.dataset.mood; $("fo-mood").value = f.mood; });
+    $("fo-brief").oninput = (e) => { f.brief = e.target.value; };
+    if ($("fo-keep")) $("fo-keep").onchange = (e) => { f.keep_sound = e.target.checked; };
+    const make = async (again) => {
+      const cut = S.footage.cut || {};
+      if ((cut.status === "done" || (S.shots.length && !S.footage.cut?.status)) && !again &&
+          !confirm(cut.status === "done" ? "Make a new cut? It replaces the current one, with any changes you made to it." : "Make the cut? It replaces the shots in this production.")) return;
+      const body = {brief: f.brief, length: f.length, pace: f.pace, aspect: f.aspect, keep_sound: f.music === "none" ? true : f.keep_sound,
+        music: {kind: f.music, media: f.song, mood: f.mood}};
+      try { await api(`/api/editor/${PID}/cut`, body); toast("Making the cut…"); load(true); } catch (e) { toast(e.message); }
+    };
+    if ($("fo-make")) $("fo-make").onclick = () => make(false);
+    if ($("fo-again")) $("fo-again").onclick = () => make(true);
+    if ($("fo-stop")) $("fo-stop").onclick = async () => { await api(`/api/editor/${PID}/cut/stop`, {}); load(true); };
+    if ($("fo-watch")) $("fo-watch").onclick = () => { setView("storyboard"); sel.scene = S.scenes[0]?.id; sel.shot = S.shots[0]?.id; $("prange").value = "film"; Player.stop(); Player.t = 0; paint(); setM("stage"); Player.play(); };
+    if ($("fo-export")) $("fo-export").onclick = () => $("export").click();
+    if ($("fo-jump")) $("fo-jump").onclick = () => v.querySelector(".fo-side").scrollIntoView({behavior: "smooth", block: "start"});
+    $("fo-ask").onclick = () => { setTab("agent"); setM("agent"); scope = "story"; paintScope(); chatSend("Look at my footage and suggest how to cut it: the length, pace, music and what to focus on. Tell me why, then ask before making the cut."); };
+    const g = $("fo-grid");
+    g.onclick = async (e) => {
+      const del = e.target.closest("[data-fdel]");
+      if (del) { e.stopPropagation(); const it = S.footage.items.find((x) => x.id === del.dataset.fdel); if (!confirm(`Remove “${it?.name}” from this production?`)) return;
+        Object.keys(FO.up).forEach((k) => { if (FO.up[k].id === del.dataset.fdel) FO.up[k].cancel = true; });
+        await api(`/api/editor/${PID}/media/${del.dataset.fdel}/delete`, {}); load(true); return; }
+      if (e.target.closest("select")) return;
+      const card = e.target.closest("[data-fitem]"); if (card) foOpen(card.dataset.fitem);
+    };
+    g.onchange = async (e) => { const sel_ = e.target.closest("[data-fuse]"); if (!sel_) return;
+      await api(`/api/editor/${PID}/media/${sel_.dataset.fuse}/use`, {use: sel_.value}); toast(sel_.value === "never" ? "Left out of the cut" : sel_.value === "must" ? "Always used in the cut" : "The studio decides"); load(true); };
+  }
+  function foOpen(id) {
+    const i = S.footage.items.find((x) => x.id === id); if (!i) return;
+    if (i.kind === "music") {
+      modal(`<h2>♫ ${esc(i.name)}</h2><audio controls src="${esc(i.preview)}" style="width:100%"></audio>
+        ${i.sections?.length ? `<div class="fo-secbar">${i.sections.map((s) => `<i style="flex:${(s.end - s.start).toFixed(1)};opacity:${(0.25 + 0.75 * s.energy).toFixed(2)}" title="${foSecs(s.start)}–${foSecs(s.end)} · energy ${Math.round(s.energy * 100)}%"></i>`).join("")}</div><div class="ed-note">${Math.round(i.bpm)} BPM · ${i.sections.length} parts. Brighter = louder; cuts come faster there when the pace follows the music.</div>` : `<div class="ed-note">${esc(i.message)}</div>`}
+        <div class="acts"><button class="ed-btn" data-act="close">Close</button></div>`, () => true);
+      return;
+    }
+    if (i.kind === "photo") {
+      modal(`<h2>🖼 P${i.n} · ${esc(i.name)}</h2><img src="${esc(i.preview)}" alt="" style="max-width:100%;max-height:60vh;border-radius:10px;display:block;margin:auto">
+        <div class="ed-note">${esc(i.what || "")}${i.quality != null ? ` · quality ${i.quality}/10 · interest ${i.interest}/10` : ""}${(i.problems || []).length ? " · " + esc(i.problems.join(", ")) : ""}</div>
+        <div class="acts"><button class="ed-btn" data-act="close">Close</button></div>`, () => true);
+      return;
+    }
+    const ms = i.moments || [];
+    modal(`<h2>🎬 V${i.n} · ${esc(i.name)}</h2>
+      <video id="fo-pv" src="${esc(i.preview)}" controls playsinline preload="metadata" style="width:100%;max-height:46vh;background:#000;border-radius:10px"></video>
+      <div class="fo-mbar">${ms.map((m) => `<i data-mt="${m.from}" style="flex:${(m.to - m.from).toFixed(2)};--q:${(((m.quality ?? 5) + (m.interest ?? 5)) / 20).toFixed(2)}" class="${m.use}" title="${foSecs(m.from)}–${foSecs(m.to)} · ${esc(m.what || "")}"></i>`).join("")}</div>
+      <div class="ed-note">${ms.length} moments, found at the clip's own cuts and every few seconds in long takes. Brighter = better. Click one to play it.</div>
+      <div class="fo-moments">${ms.map((m) => `<div class="fo-mo ${m.use}" data-mt="${m.best_from ?? m.from}">
+        <div class="th">${m.thumb ? `<img src="${esc(m.thumb)}" alt="" loading="lazy">` : ""}</div>
+        <div class="m"><b>${foSecs(m.from)}–${foSecs(m.to)}</b> <span class="sc">${m.quality != null ? `quality ${m.quality} · interest ${m.interest ?? "–"}` : ""}</span><span>${esc(m.what || "Not described")}</span>${(m.problems || []).length ? `<span class="pb">${esc(m.problems.join(", "))}</span>` : ""}</div>
+        <select data-muse="${m.k}" aria-label="Use this moment"><option value="auto" ${m.use === "auto" ? "selected" : ""}>Studio decides</option><option value="must" ${m.use === "must" ? "selected" : ""}>★ Always</option><option value="never" ${m.use === "never" ? "selected" : ""}>Leave out</option></select></div>`).join("")}</div>
+      <div class="acts"><button class="ed-btn" data-act="close">Close</button></div>`, () => true);
+    $("sheet").classList.add("wide");
+    const pv = $("fo-pv");
+    $("sheet").querySelectorAll("[data-mt]").forEach((d) => d.addEventListener("click", (e) => { if (e.target.closest("select")) return; pv.currentTime = +d.dataset.mt; pv.play().catch(() => {}); }));
+    $("sheet").querySelectorAll("[data-muse]").forEach((s_) => s_.onchange = async () => { await api(`/api/editor/${PID}/media/${i.id}/use`, {moment: +s_.dataset.muse, use: s_.value}); s_.closest(".fo-mo").className = "fo-mo " + s_.value; load(); });
+  }
+  async function foUpload(files) {
+    for (const file of files) FO.queue.push(file);
+    foPump(); foPaintCards();
+  }
+  function foPump() {
+    while (FO.active < 2 && FO.queue.length) {
+      const file = FO.queue.shift(); FO.active++;
+      foOne(file).finally(() => { FO.active--; foPump(); load(true); });
+    }
+  }
+  async function foOne(file) {
+    const key = Math.random().toString(36).slice(2);
+    const u = FO.up[key] = {name: file.name, size: file.size, sent: 0};
+    try {
+      const st = await api(`/api/editor/${PID}/media`, {name: file.name, size: file.size, mime: file.type || ""});
+      u.id = st.id; u.sent = st.received || 0;
+      let off = u.sent, tries = 0;
+      while (off < file.size && !u.cancel) {
+        try {
+          const r = await fetch(`/api/editor/${PID}/media/${st.id}/chunk?offset=${off}`, {method: "PUT", body: file.slice(off, off + st.chunk)});
+          if (r.status === 409) { const j = await r.json().catch(() => ({})); try { off = JSON.parse(j.detail).received; } catch (_) { throw new Error("out of step"); } continue; }
+          if (r.status === 401) { location.href = "/login"; return; }
+          if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.detail || r.statusText); }
+          off = (await r.json()).received; u.sent = off; tries = 0; foPaintCards();
+        } catch (e) {
+          if (++tries > 8) throw e;
+          await new Promise((res) => setTimeout(res, Math.min(20000, 1000 * 2 ** tries)));
+        }
+      }
+      if (!u.cancel) await api(`/api/editor/${PID}/media/${st.id}/done`, {});
+    } catch (e) { toast(`${file.name}: ${e.message}`); }
+    finally { delete FO.up[key]; }
+  }
+  window.addEventListener("beforeunload", (e) => { if (Object.keys(FO.up).length || FO.queue.length) { e.preventDefault(); e.returnValue = ""; } });
+
+  // The inspector for a shot made from the person's own footage or photo.
+  function footageInspector(sh) {
+    const o = sh.opts || {}, F = S.footage, m = F.items.find((x) => x.id === o.media);
+    const fr = o.frame || {x: 50, fit: false};
+    const photo = sh.make === "photo";
+    const src = m ? (photo ? `<img src="${esc(m.preview)}" alt="" class="fo-src">` : `<video id="fs-vid" class="fo-src" src="${esc(m.preview)}#t=${o.in || 0}" controls playsinline preload="metadata" muted></video>`) : `<div class="ed-note warn">This file was removed from your footage.</div>`;
+    const beats = F.beats || [];
+    const nb = beats.length > 1 ? Math.round(sh.seconds / ((beats[beats.length - 1] - beats[0]) / (beats.length - 1))) : null;
+    return `<div class="ed-group"><h3>${photo ? "🖼 From your photos" : "🎥 From your footage"}</h3>
+      <div class="ed-note"><b>${esc(m ? m.name : "?")}</b> · ${esc(o.item || "")}${o.score ? ` · score ${o.score}/10` : ""}</div>
+      ${src}
+      ${o.why ? `<div class="ed-note">What's in it: ${esc(o.why)}</div>` : ""}</div>
+      ${photo ? `<div class="ed-group"><h3>Movement</h3>${foChips("fs-move", [["in", "Slow zoom in"], ["out", "Zoom out"], ["left", "Pan left"], ["right", "Pan right"], ["still", "Still"]], o.move || "in")}
+        <label class="ed-field">Seconds<input id="fs-secs" type="number" min="0.5" max="20" step="0.1" value="${(+sh.seconds).toFixed(2)}"></label></div>`
+      : `<div class="ed-group"><h3>The part used <span class="c ed-note">${(+sh.seconds).toFixed(2)} s${nb ? ` · ${nb} beat${nb === 1 ? "" : "s"}` : ""}</span></h3>
+        <div class="ed-row2"><label class="ed-field">From (s)<input id="fs-in" type="number" step="0.05" min="0" value="${(+o.in || 0).toFixed(2)}"></label>
+        <label class="ed-field">To (s)<input id="fs-out" type="number" step="0.05" min="0" value="${(+o.out || 0).toFixed(2)}"></label></div>
+        <div class="fo-row"><button class="ed-btn sm" id="fs-setin" type="button" title="Start the shot at the frame showing in the player above">⇤ Start here</button><button class="ed-btn sm" id="fs-setout" type="button" title="End the shot at the frame showing in the player above">End here ⇥</button><button class="ed-btn sm" id="fs-play" type="button">▶ Play this part</button></div>
+        <div class="ed-note">Changing the length moves the shots after it. Keep it the same to stay on the beat.</div>
+        <label class="ed-switch"><input type="checkbox" id="fs-sound" ${o.sound ? "checked" : ""}> Use the clip's own sound</label></div>`}
+      <div class="ed-group"><h3>Framing <span class="c ed-note">for ${esc(S.aspect)}</span></h3>
+        ${foChips("fs-fit", [["0", "Fill the frame", "cropped around the subject"], ["1", "Whole picture", "over a soft blurred fill"]], fr.fit ? "1" : "0")}
+        ${!fr.fit ? `<label class="ed-field">Keep in view: left ↔ right<input id="fs-x" type="range" min="0" max="100" value="${fr.x ?? 50}"></label>` : ""}</div>
+      <div class="ed-group"><h3>Swap for another moment</h3><div class="fo-alts" id="fs-alts"><div class="ed-note">Loading…</div></div></div>
+      <div class="ed-group"><label class="ed-field">Title<input data-f="title" value="${esc(sh.title)}" maxlength="80"></label></div>
+      <div class="ed-group" style="display:flex;gap:6px;flex-wrap:wrap">${sh.clip ? `<a class="ed-btn sm" href="${esc(sh.clip)}" download>⤓ Clip</a>` : ""}<button class="ed-btn sm" id="ins-ask">✨ Ask about this shot</button></div>`;
+  }
+  function wireFootage(sh) {
+    const o = sh.opts || {}, pane = $("pane-shot");
+    const src = (b, msg) => api(`/api/editor/${PID}/shots/${sh.id}/source`, b).then(() => { if (msg) toast(msg); load(true); }).catch((e) => toast(e.message));
+    const vid = $("fs-vid");
+    if ($("fs-in")) {
+      const save = () => src({in: +$("fs-in").value, out: +$("fs-out").value}, "Updated");
+      $("fs-in").onchange = save; $("fs-out").onchange = save;
+      $("fs-setin").onclick = () => { if (vid) { $("fs-in").value = vid.currentTime.toFixed(2); save(); } };
+      $("fs-setout").onclick = () => { if (vid) { $("fs-out").value = vid.currentTime.toFixed(2); save(); } };
+      $("fs-play").onclick = () => { if (!vid) return; vid.currentTime = +o.in || 0; vid.play().catch(() => {}); const end = +o.out;
+        const stop = () => { if (vid.currentTime >= end) { vid.pause(); vid.removeEventListener("timeupdate", stop); } }; vid.addEventListener("timeupdate", stop); };
+      $("fs-sound").onchange = (e) => src({sound: e.target.checked}, e.target.checked ? "The clip's sound is used" : "Clip sound off");
+    }
+    if ($("fs-secs")) $("fs-secs").onchange = (e) => src({seconds: +e.target.value}, "Updated");
+    pane.querySelectorAll("[data-fo]").forEach((g) => g.onclick = (e) => { const b = e.target.closest("[data-v]"); if (!b) return;
+      if (g.dataset.fo === "fs-move") src({move: b.dataset.v}, "Movement changed");
+      if (g.dataset.fo === "fs-fit") src({frame: {x: (o.frame || {}).x ?? 50, fit: b.dataset.v === "1"}}, "Framing changed"); });
+    if ($("fs-x")) $("fs-x").onchange = (e) => src({frame: {x: +e.target.value, fit: false}}, "Framing changed");
+    api(`/api/editor/${PID}/shots/${sh.id}/alternatives`).then((r) => {
+      const box = $("fs-alts"); if (!box) return;
+      box.innerHTML = r.items.length ? r.items.map((a) => `<button type="button" class="fo-alt" data-alt="${a.id}" title="${esc(a.what)}"><img src="${esc(a.thumb)}" alt="" loading="lazy"><span>${esc(a.id)} · ${a.score}</span><small>${esc(a.what.slice(0, 60))}${a.fits ? "" : " · shorter"}</small></button>`).join("")
+        : `<div class="ed-note">Every moment is already in the cut.</div>`;
+      box.querySelectorAll("[data-alt]").forEach((b) => b.onclick = () => src({item: b.dataset.alt}, "Swapped"));
+    }).catch(() => {});
+  }
+
   // ------------------------------------------------------------------ modal helper
   function modal(html, onAct) {
     $("sheet").innerHTML = html; $("sheet").classList.remove("wide", "review"); $("modal").hidden = false;
@@ -1584,7 +1875,15 @@
   }
   function paintScope() {
     ["story", "scene", "shot"].forEach((k) => $("scope-" + k).classList.toggle("on", scope === k));
-    const quick = scope === "shot"
+    const own = S && (S.format === "footage" || (S.footage?.items || []).length);
+    const ownShot = own && ["footage", "photo"].includes(shotById(sel.shot)?.make);
+    const quick = own && (scope === "story" || !S.shots.length)
+      ? (S.footage?.cut?.status === "done"
+        ? ["Make it shorter and punchier", "Use more of the best moments of the people", "Try another arrangement with the same music", "Write different music for it", "Export the film"]
+        : ["Look at my footage and suggest how to cut it", "Which of my clips are the strongest, and why?", "Make the cut with the suggested settings", "Make a 30 second vertical cut with upbeat music"])
+      : ownShot
+      ? ["Swap this shot for a stronger moment", "Show the whole picture in this shot", "Use this clip's own sound", "Leave this clip out of the cut"]
+      : scope === "shot"
       ? ["Define this shot: framing, length, prompt, references", "Give me 2 picture options for this shot", "Write a line for this shot and voice it", "Render this shot now"]
       : scope === "scene"
       ? ["Define the shots this scene should have", "Make pictures for this scene's characters and places", "Give every shot in this scene a picture", "Score this scene", "Render this scene"]

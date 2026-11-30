@@ -55,7 +55,10 @@ TRACKS = ("dialogue", "ambience", "music")
 REF_KINDS = ("character", "location", "prop", "style", "voice")
 FRAMINGS = ("", "EWS", "WS", "MS", "MCU", "CU", "ECU", "OTS", "POV", "2S", "INSERT")
 MAKES = ("animate", "perform", "lipsync", "motion", "talk2", "longtalk", "recast", "restyle",
-         "graphic")
+         "graphic", "footage", "photo")
+# footage / photo: the person's own video or photo (app/footage.py, 2026-11-30): a part of an
+# uploaded video (opts in/out) or a photo with a slow pan/zoom, made into a clip on the CPU.
+FOOTAGE_MAKES = ("footage", "photo")
 # graphic: an animated chart drawn by code (app/charts.py) -- the numbers the speakers cite, on
 # screen while their voice plays over it (2026-11-27). No GPU, no picture model.
 TALK_MAKES = ("talk2", "longtalk")
@@ -391,11 +394,18 @@ def cap_seconds(make: str) -> int:
     return {"perform": cfg.SINGLE_MAX_SECONDS, "lipsync": cfg.LIPSYNC_MAX_SECONDS,
             "motion": cfg.MOTION_MAX_SECONDS, "talk2": cfg.TALK_MAX_SECONDS,
             "longtalk": cfg.TALK_MAX_SECONDS, "recast": cfg.REMAKE_MAX_SECONDS,
-            "restyle": cfg.REMAKE_MAX_SECONDS, "graphic": cfg.TALK_MAX_SECONDS}.get(
+            "restyle": cfg.REMAKE_MAX_SECONDS, "graphic": cfg.TALK_MAX_SECONDS,
+            "footage": 60, "photo": 20}.get(
         make, cfg.STORYBOARD_MAX_SECONDS)
 
 
-def _clamp(make: str, seconds) -> int:
+def _clamp(make: str, seconds) -> int | float:
+    if make in FOOTAGE_MAKES:
+        # Cut on the beat: footage keeps fractions of a second.
+        try:
+            return round(max(0.3, min(cap_seconds(make), float(seconds))), 3)
+        except (TypeError, ValueError):
+            return 3.0
     try:
         v = int(round(float(seconds)))
     except (TypeError, ValueError):
@@ -2611,7 +2621,7 @@ def needs_picture(pid: str, shot) -> bool:
       perform          -- the reference model has no first frame; references are enough
     """
     make = shot["make"] or "animate"
-    if make in REMAKE_MAKES or make == "graphic":
+    if make in REMAKE_MAKES or make == "graphic" or make in FOOTAGE_MAKES:
         return False
     if make == "motion":
         return _performer_picture(pid, shot) is None
@@ -3913,11 +3923,32 @@ def _mix_film(project) -> Path:
     work.mkdir(parents=True, exist_ok=True)
     w, h = int(params.get("width", 480)), int(params.get("height", 864))
     k = 2 if params.get("upscale") in ("latent", "refine") else 1
+    from app import footage
+    if any(s["make"] in FOOTAGE_MAKES for s in shots):
+        # The person's own footage is exported at full HD, not at the video models' 0.4 MP.
+        w, h = footage.export_size(params)
+        k = 1
+        for s in shots:
+            if s["make"] in FOOTAGE_MAKES and (s["status"] != "done" or not s["clip_path"] or
+                                               not Path(s["clip_path"]).exists()):
+                try:
+                    footage.conform_now(pid, s)
+                except Exception as exc:                       # noqa: BLE001
+                    log.warning("footage shot %s could not be prepared: %s", s["id"], exc)
+        shots = ordered_shots(pid)
     total = sum(float(s["seconds"] or 0) for s in shots)
 
     # 1) picture: every clip trimmed/padded to its shot length, scaled, joined.
     inputs, filters = [], []
     has_clip = []
+    # Each shot's length in whole frames, rounded on the film's clock rather than shot by shot:
+    # per-shot rounding drifted cuts ~0.1 s off the beat by 25 s into a footage montage
+    # (2026-11-30). Integer-second shots are unchanged.
+    edges, acc = [], 0.0
+    for s in shots:
+        a = round(acc * 24)
+        acc += float(s["seconds"] or 0)
+        edges.append(max(1, round(acc * 24) - a))
     for i, s in enumerate(shots):
         clip = s["clip_path"] if s["clip_path"] and Path(s["clip_path"]).exists() else None
         pic = assets.get(s["asset_id"]) if s["asset_id"] else None
@@ -3931,7 +3962,7 @@ def _mix_film(project) -> Path:
                        f"color=c=black:s={w * k}x{h * k}:r=24"]
         filters.append(f"[{i}:v]scale={w * k}:{h * k}:force_original_aspect_ratio=increase,"
                        f"crop={w * k}:{h * k},setsar=1,fps=24,"
-                       f"tpad=stop_mode=clone:stop_duration=30,trim=duration={s['seconds']},"
+                       f"tpad=stop_mode=clone:stop_duration=30,trim=end_frame={edges[i]},"
                        f"setpts=PTS-STARTPTS[v{i}]")
     crop = ASPECTS[aspect_of(params)][1]
     tail = f",crop=iw:trunc(iw/{crop}/2)*2" if crop else ""
@@ -3944,7 +3975,8 @@ def _mix_film(project) -> Path:
     t = 0.0
     for i, s in enumerate(shots):
         # Lip-sync shots carry the dialogue line, which is already on its track.
-        if has_clip[i] and (s["make"] in REMAKE_MAKES or
+        own = s["make"] in FOOTAGE_MAKES and _jl(s["opts"], {}).get("sound")
+        if has_clip[i] and (s["make"] in REMAKE_MAKES or own or
                             (s["make"] == "perform" and not mix["shot"]["mute"])) and \
                 _has_audio(s["clip_path"]):
             lab = f"sa{i}"
@@ -4605,6 +4637,7 @@ def state(project, base: str) -> dict:
         "agent_applies": bool(params.get("agent_applies")),
         "progress": drawing_progress(pid),
         "podcast": _podcast_view(pid),
+        "footage": _footage_view(pid), "format": params.get("format") or "",
         "image_model": params.get("image_model") or "",
         "wait_for_cast": params.get("wait_for_cast", True) is not False,
         "planner": cfg.PLANNER_MODEL,
@@ -4614,6 +4647,11 @@ def state(project, base: str) -> dict:
         "limits": {m: cap_seconds(m) for m in MAKES},
         **service.retention(project["updated_at"]), "now": db.now(),
     }
+
+
+def _footage_view(pid: str) -> dict:
+    from app import footage
+    return footage.view(pid)
 
 
 STORY_FOR_AGENT = 60000     # characters; a 9:40 episode with its cast table is ~10,000
@@ -4684,6 +4722,10 @@ def describe_for_agent(project_id: str, focus_shot: str | None = None, compact: 
     if fb:
         lines.append(fb)
     lines.append(_story_for_agent(project["story"]))
+    from app import footage
+    fd = footage.describe_for_agent(project_id)
+    if fd:
+        lines.append(fd)
     refs = db.query("SELECT * FROM prod_refs WHERE project_id=? ORDER BY idx", (project_id,))
     if refs:
         lines.append("References:")
@@ -5379,8 +5421,112 @@ async def _t_export(user, args, base):
     return {"status": "mixing the film on the CPU; it appears on the Export button"}
 
 
+async def _t_footage(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    pid = project["id"]
+    v = footage.view(pid)
+    return {"summary": footage.describe_for_agent(pid), "recommend": v["recommend"], "cut": v["cut"],
+            "files": [{k: i.get(k) for k in ("id", "n", "kind", "name", "status", "message", "use",
+                                             "seconds", "what", "quality", "interest", "bpm")}
+                      for i in v["items"]]}
+
+
+async def _t_make_cut(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    music = args.get("music") or "write"
+    song = args.get("song_id")
+    if music == "song" and not song:
+        s = db.one("SELECT id FROM prod_media WHERE project_id=? AND kind='music' AND status!='failed' "
+                   "ORDER BY idx DESC LIMIT 1", (project["id"],))
+        song = s["id"] if s else None
+    cut = footage.start_cut(project, user, {
+        "brief": args.get("brief") or project["story"] or "", "length": args.get("seconds") or "auto",
+        "pace": args.get("pace") or "auto", "aspect": args.get("aspect"),
+        "keep_sound": args.get("keep_sound", music == "none"),
+        "music": {"kind": music, "media": song, "mood": args.get("mood") or ""}})
+    return {"status": "the cut is being made (music, watching, planning, laying out on the beat); "
+                      "its progress shows on the Footage tab. Check footage_overview for the result.",
+            "settings": cut.get("settings")}
+
+
+async def _t_swap_footage(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    b = {k: args[k] for k in ("item", "in", "out", "move", "sound", "seconds") if k in args}
+    if "frame" in args and isinstance(args["frame"], dict):
+        b["frame"] = args["frame"]
+    footage.set_source(project, args["shot_id"], b)
+    return {"ok": True, "alternatives": footage.alternatives(project["id"], args["shot_id"], 5)}
+
+
+async def _t_footage_use(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    use = args.get("use") if args.get("use") in ("auto", "must", "never") else "auto"
+    ref = str(args.get("item") or "").upper()
+    rows = db.query("SELECT * FROM prod_media WHERE project_id=?", (project["id"],))
+    m = re.match(r"^([VP])(\d+)(?:\.(\d+))?$", ref)
+    if not m:
+        raise HTTPException(400, "item is V<n> (a whole video), V<n>.<k> (one moment) or P<n> (a photo)")
+    row = next((r for r in rows if r["idx"] == int(m.group(2))), None)
+    if row is None:
+        raise HTTPException(404, f"no {ref} in this production's footage")
+    if m.group(3) is not None:
+        an = _jl(row["analysis"], {})
+        for mo in an.get("moments") or []:
+            if mo["k"] == int(m.group(3)):
+                mo["use"] = use
+        db.run("UPDATE prod_media SET analysis=? WHERE id=?", (json.dumps(an), row["id"]))
+    else:
+        db.run("UPDATE prod_media SET use=? WHERE id=?", (use, row["id"]))
+    return {"ok": True, "item": ref, "use": use}
+
+
 _PID = {"project_id": {"type": "string"}}
 AGENT_TOOLS = {
+    "footage_overview": {
+        "handler": _t_footage, "light": True,
+        "schema": {"type": "object", "required": ["project_id"], "properties": {**_PID}},
+        "description": "The person's own uploaded videos, photos and songs: each file's status, what "
+                       "the studio saw in it, the studio's suggested length/shape/pace with reasons, "
+                       "and the state of the cut. Use before recommending how to cut their footage."},
+    "make_cut": {
+        "handler": _t_make_cut,
+        "schema": {"type": "object", "required": ["project_id"], "properties": {
+            **_PID, "brief": {"type": "string", "description": "what to focus on / leave out, in the person's words"},
+            "seconds": {"description": "15, 30, 60, \"song\" (the whole song) or \"auto\" (the suggestion)"},
+            "pace": {"type": "string", "enum": ["auto", "calm", "upbeat", "energetic"]},
+            "music": {"type": "string", "enum": ["song", "write", "none"],
+                      "description": "song = their uploaded song; write = the studio writes one to fit; none = the clips' own sound"},
+            "song_id": {"type": "string"}, "mood": {"type": "string", "description": "for music=write"},
+            "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1"]},
+            "keep_sound": {"type": "boolean", "description": "keep the clips' own sound under the music"}}},
+        "description": "Cut the person's own footage to music: picks the best moments, snaps every "
+                       "cut to the beat, REPLACES the production's shots with footage/photo shots and "
+                       "puts the music on the timeline. Ask before using it on a production that "
+                       "already has shots the person worked on."},
+    "swap_footage": {
+        "handler": _t_swap_footage, "light": True,
+        "schema": {"type": "object", "required": ["project_id", "shot_id"], "properties": {
+            **_PID, "shot_id": {"type": "string"},
+            "item": {"type": "string", "description": "another moment: V<n>.<k> or P<n> (see footage_overview)"},
+            "in": {"type": "number"}, "out": {"type": "number"},
+            "move": {"type": "string", "enum": ["in", "out", "left", "right", "still"]},
+            "sound": {"type": "boolean"}, "seconds": {"type": "number", "description": "photos only"},
+            "frame": {"type": "object", "properties": {"x": {"type": "integer"}, "fit": {"type": "boolean"}},
+                      "description": "x 0-100 = what to keep in view left-right; fit = show the whole picture"}}},
+        "description": "Change one footage/photo shot: another moment, a different part (in/out "
+                       "seconds of the source), the photo's movement, framing or the clip's own sound. "
+                       "Returns other moments that fit."},
+    "set_footage_use": {
+        "handler": _t_footage_use, "light": True,
+        "schema": {"type": "object", "required": ["project_id", "item", "use"], "properties": {
+            **_PID, "item": {"type": "string", "description": "V<n>, V<n>.<k> or P<n>"},
+            "use": {"type": "string", "enum": ["auto", "must", "never"]}}},
+        "description": "Always use (must), leave out (never) or let the studio decide (auto) for a "
+                       "video, one moment of it, or a photo, in the next cut."},
     "production_state": {
         "handler": _t_state, "light": True,
         "schema": {"type": "object", "required": ["project_id"],
@@ -6384,6 +6530,10 @@ async def stop_all(project, user: auth.User) -> dict:
     from app import podcast as _pod
     if _pod.cancel_for_project(pid):
         done["podcast"] = True
+    from app import footage as _fo
+    if _fo._cut_state(pid).get("status") in ("queued", "music", "watching", "planning", "applying"):
+        _fo.stop_cut(pid)
+        done["cut"] = True
     # the agent first, so it does not start anything new meanwhile
     for t in db.query("SELECT id, status FROM agent_threads WHERE project_id=? AND status IN "
                       "('queued','planning','executing','watching')", (pid,)):
@@ -6522,7 +6672,7 @@ def delete_production_rows(pid: str) -> None:
                       (pid,)):
         if c["path"]:
             Path(c["path"]).unlink(missing_ok=True)
-    for t in ("prod_scenes", "prod_refs", "prod_clips", "proposals"):
+    for t in ("prod_scenes", "prod_refs", "prod_clips", "proposals", "prod_media"):
         db.run(f"DELETE FROM {t} WHERE project_id=?", (pid,))
 
 

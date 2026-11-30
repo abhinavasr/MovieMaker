@@ -359,6 +359,32 @@ CREATE TABLE IF NOT EXISTS prod_clips (
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
 );
+-- The person's own footage for a production (app/footage.py, 2026-11-30): videos, photos and
+-- songs uploaded in pieces, each with a preview copy and what the analysis found in it.
+CREATE TABLE IF NOT EXISTS prod_media (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    user_id    TEXT NOT NULL,
+    idx        INTEGER NOT NULL,
+    kind       TEXT NOT NULL,             -- video | photo | music
+    name       TEXT NOT NULL,
+    mime       TEXT NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    received   INTEGER NOT NULL DEFAULT 0,
+    path       TEXT NOT NULL,
+    proxy      TEXT,                      -- small H.264 copy for the editor and the analysis
+    thumb      TEXT,
+    status     TEXT NOT NULL DEFAULT 'uploading',
+    -- uploading | preparing | analysing | watching | ready | failed
+    message    TEXT NOT NULL DEFAULT '',
+    error      TEXT,
+    info       TEXT NOT NULL DEFAULT '{}',   -- seconds, width, height, fps, audio
+    analysis   TEXT NOT NULL DEFAULT '{}',   -- moments (video), score (photo), beats (music)
+    use        TEXT NOT NULL DEFAULT 'auto', -- auto | must | never
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS prod_media_project ON prod_media(project_id, idx);
 CREATE TABLE IF NOT EXISTS proposals (
     id         TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,

@@ -10,6 +10,7 @@
     <input class="ed-title" id="ptitle" value="{{ project.title }}" aria-label="Production title" maxlength="120">
     <nav class="ed-views" aria-label="Views">
       <button type="button" data-view="storyboard" class="on">▦ <span class="t">Storyboard</span></button>
+      <button type="button" data-view="footage" title="Your own videos, photos and songs: the studio picks the best moments and cuts them to music">🎞 <span class="t">Footage</span></button>
       <button type="button" data-view="assets">🖼 <span class="t">Assets</span></button>
       <button type="button" data-view="timeline">☰ <span class="t">Timeline</span></button>
     </nav>
@@ -70,6 +71,7 @@
         <div class="ed-strip" id="strip"></div>
       </div>
       <div id="v-assets" class="ed-assets" hidden></div>
+      <div id="v-footage" class="ed-footage" hidden></div>
       <div class="ed-tl" id="tl">
         <div class="ed-tl-grip" id="tl-grip" title="Drag to resize the timeline" role="separator" aria-orientation="horizontal" aria-label="Resize timeline"></div>
         <div class="ed-tl-bar"><button type="button" class="ed-tl-toggle" id="tl-toggle" aria-expanded="true"><span id="tl-caret">▾</span><span id="tl-title">Scene timeline</span></button><span id="tl-time"></span><span class="sp"></span>

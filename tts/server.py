@@ -405,6 +405,79 @@ async def transcribe_song(audio: UploadFile = File(...)):
     return {"text": text, "seconds": round(len(wav) / sr, 1)}
 
 
+MAX_ANALYSE_S = 900.0
+
+
+def _analyse_music(wav: np.ndarray, sr: int) -> dict:
+    """Beats, bars and sections of a song, for cutting video to it (Story Studio's footage
+    montage, 2026-11-30). Signal processing only: the beat grid is arithmetic over the audio,
+    repeatable and fast (~0.1 s for 30 s, ~8 s for 5 min on the CPU)."""
+    import librosa
+    y = librosa.resample(wav, orig_sr=sr, target_sr=22050) if sr != 22050 else wav
+    sr = 22050
+    dur = len(y) / sr
+    hop = 512
+    oenv = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+    tempo, beats = librosa.beat.beat_track(onset_envelope=oenv, sr=sr, hop_length=hop,
+                                           units="frames")
+    tempo = float(np.atleast_1d(tempo)[0]) if np.size(tempo) else 0.0
+    bt = librosa.frames_to_time(beats, sr=sr, hop_length=hop)
+    if len(bt) < 4:
+        return {"seconds": round(dur, 2), "bpm": round(tempo, 1), "beats": [round(float(t), 3) for t in bt],
+                "downbeats": [], "sections": [{"start": 0.0, "end": round(dur, 2), "energy": 0.5}]}
+    # The bar line: of the four phases, the one whose beats carry the most onset energy.
+    phase = max(range(4), key=lambda p: float(oenv[beats[p::4]].sum()))
+    downbeats = bt[phase::4]
+    # Loudness per beat (0..1 within this song), for "energy" of each part.
+    rms = librosa.feature.rms(y=y, hop_length=hop)[0]
+    rms_b = np.array([rms[a:b].mean() if b > a else rms[a] for a, b in
+                      zip(beats, list(beats[1:]) + [len(rms) - 1])])
+    lo, hi = np.percentile(rms_b, 5), np.percentile(rms_b, 95)
+    loud = np.clip((rms_b - lo) / max(1e-6, hi - lo), 0, 1)
+    # Sections: agglomerative clustering of beat-synchronous chroma + timbre, about one
+    # boundary per 15-25 s, each boundary moved onto the nearest bar line.
+    chroma = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    mf = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=hop)
+    feat = librosa.util.sync(np.vstack([librosa.util.normalize(chroma, axis=1),
+                                        librosa.util.normalize(mf, axis=1)]), beats)
+    k = int(max(1, min(10, round(dur / 18))))
+    bounds = sorted(set(librosa.segment.agglomerative(feat, k + 1).tolist())) if k > 1 else [0]
+    cuts = [0.0]
+    for b in bounds[1:]:
+        t = float(bt[min(b, len(bt) - 1)])
+        t = float(downbeats[np.argmin(np.abs(downbeats - t))]) if len(downbeats) else t
+        if t - cuts[-1] >= 6.0 and dur - t >= 4.0:
+            cuts.append(t)
+    edges = cuts + [dur]
+    sections = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        sel = (bt >= a) & (bt < b)
+        sections.append({"start": round(a, 2), "end": round(b, 2),
+                         "energy": round(float(loud[sel].mean()) if sel.any() else 0.5, 2)})
+    return {"seconds": round(dur, 2), "bpm": round(tempo, 1),
+            "beats": [round(float(t), 3) for t in bt],
+            "downbeats": [round(float(t), 3) for t in downbeats],
+            "sections": sections}
+
+
+@app.post("/analyze_music")
+async def analyze_music(audio: UploadFile = File(...)):
+    """Beat grid and sections of a track (wav), up to 15 minutes. CPU only."""
+    raw = await audio.read(300 * 1024 * 1024 + 1)
+    try:
+        wav, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
+    except Exception:                                          # noqa: BLE001
+        raise HTTPException(415, "the track is not readable audio (send wav)")
+    if wav.ndim == 2:
+        wav = wav.mean(axis=1)
+    wav = wav[: int(MAX_ANALYSE_S * sr)]
+    try:
+        return await asyncio.to_thread(_analyse_music, wav, sr)
+    except Exception as exc:                                   # noqa: BLE001
+        log.exception("music analysis failed")
+        raise HTTPException(500, f"could not analyse the track: {exc}")
+
+
 @app.post("/clone")
 async def clone(text: str = Form(...), reference_audio: UploadFile = File(...),
                 reference_text: str | None = Form(None), language: str = Form("Auto"),
