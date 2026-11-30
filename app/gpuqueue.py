@@ -183,9 +183,9 @@ def _need_mb(kind: str, row_id: str, job_kind) -> int | None:
     if job_kind == "style_train":
         return STYLE_TRAIN_MB
     if kind == "speech":
-        row = db.one("SELECT language, voice FROM speech WHERE id=?", (row_id,))
+        row = db.one("SELECT language, voice, instruct FROM speech WHERE id=?", (row_id,))
         from app import speech
-        if row and speech.uses_voxcpm(row["language"], row["voice"]):
+        if row and speech.uses_voxcpm(row["language"], row["voice"], row["instruct"]):
             return BURMESE_SPEECH_MB
         if row and row["language"] == speech.SANSKRIT:
             return 3500          # Vāgdhenu: measured 2.4 GB

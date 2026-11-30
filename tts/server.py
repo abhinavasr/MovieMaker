@@ -313,6 +313,10 @@ class Speak(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     seed: int | None = None
+    # A line performed in beats: [{text, instruct, pause}] -- each beat with its own direction
+    # and `pause` seconds of silence before it (2026-11-30: one direction for a long line made
+    # comedy flat; the research says one emotion per beat, a real gap before the punchline).
+    beats: list[dict] | None = None
 
 
 @app.post("/speak")
@@ -327,10 +331,23 @@ async def speak(req: Speak):
     instruct = (req.instruct or "").strip()[:500] or None
     kw = sampling(req.temperature, req.top_p, None, None)
 
+    beats = [b for b in (req.beats or []) if " ".join(str((b or {}).get("text") or "").split())][:12]
+
     def go(m):                     # runs under the engine lock, so the seed holds
         seed_all(req.seed)
-        return m.generate_custom_voice(text=text, speaker=speaker, language=language,
-                                       instruct=instruct, **kw)
+        if not beats:
+            return m.generate_custom_voice(text=text, speaker=speaker, language=language,
+                                           instruct=instruct, **kw)
+        pieces, sr = [], 24000
+        for k, b in enumerate(beats):
+            wavs, sr = m.generate_custom_voice(
+                text=" ".join(str(b["text"]).split())[:600], speaker=speaker, language=language,
+                instruct=(str(b.get("instruct") or "").strip()[:300] or instruct), **kw)
+            gap = max(0.0, min(2.0, float(b.get("pause") or 0))) if k else 0.0
+            if k:
+                pieces.append(np.zeros(int((gap or 0.12) * sr), dtype=np.float32))
+            pieces.append(np.asarray(wavs[0], dtype=np.float32).reshape(-1))
+        return [np.concatenate(pieces)], sr
     return await _render("custom", go)
 
 

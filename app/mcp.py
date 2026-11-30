@@ -723,7 +723,8 @@ async def _design_voice(user, args, base):
     from app import editor
     project = _project(user, args)
     out = await editor._t_design_voice(user, {"project_id": project["id"],
-                                             "ref": args.get("character"), "voice": args.get("voice")}, base)
+                                             "ref": args.get("character"), "voice": args.get("voice"),
+                                             "expressive": bool(args.get("expressive"))}, base)
     return {**out, "next": "call list_characters in ~30 s; the character's lines are voiced again in it"}
 
 
@@ -1920,9 +1921,12 @@ TOOLS = [
           {**_PID, "characters": {"type": "array", "items": {"type": "string"}}}, ["project_id"]),
     _tool("design_voice", "Design a character's voice",
           "Design (or redesign) a character's own voice from a voice brief (or their "
-          "description). Their lines are voiced again in it.",
+          "description). expressive=true keeps the same voice but makes it livelier (a new "
+          "sample in their own attitude) -- use it when their lines sound flat or robotic. "
+          "Their lines are voiced again in it.",
           _design_voice,
-          {**_PID, "character": {"type": "string"}, "voice": {"type": "string"}},
+          {**_PID, "character": {"type": "string"}, "voice": {"type": "string"},
+           "expressive": {"type": "boolean"}},
           ["project_id", "character"]),
     _tool("edit_picture", "Edit a picture",
           "Change something in a scene's picture (scene) or a character's picture (character) "

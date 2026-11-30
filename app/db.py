@@ -533,7 +533,9 @@ def _migrate(conn) -> None:
                             # rows count as chosen, the assistant's new characters start at 0
                             "approved": "INTEGER NOT NULL DEFAULT 1"},
               "agent_lessons": {"project_id": "TEXT"},
-              "prod_clips": {"instruct": "TEXT NOT NULL DEFAULT ''", "auto": "INTEGER NOT NULL DEFAULT 0"},
+              "prod_clips": {"instruct": "TEXT NOT NULL DEFAULT ''", "auto": "INTEGER NOT NULL DEFAULT 0",
+                             # a line performed in beats: [{text, instruct, pause}] (2026-11-30)
+                             "beats": "TEXT NOT NULL DEFAULT ''"},
               "prod_scenes": {"refs": "TEXT NOT NULL DEFAULT '[]'",
                               # per character, the props they have in this scene (2026-11-25)
                               "wear": "TEXT NOT NULL DEFAULT '{}'",

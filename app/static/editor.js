@@ -234,6 +234,10 @@
     $("stop-ai").hidden = !parts.length;
     $("stop-ai").title = parts.length ? "Stop: " + parts.join(" · ") : "";
   }
+  $("lively-all").onclick = async () => {
+    if (!confirm("Make every designed voice in this production livelier? Each character keeps their voice but gets a new, expressive sample, and their lines are voiced again.")) return;
+    try { const d = await api(`/api/editor/${PID}/design-voices`, {expressive: true}); toast(d.characters ? `Making ${d.characters} voice(s) livelier; their lines follow automatically` : "No designed voices to change"); load(true); } catch (e) { toast(e.message); }
+  };
   $("free-gpu").onclick = async () => { try { const d = await api(`/api/editor/${PID}/free-gpu`, {}); toast(d.message); } catch (e) { toast(e.message); } };
   $("stop-ai").onclick = () => {
     const parts = aiSummary();
@@ -445,7 +449,7 @@
       ${goesWith(r)}
       <div class="ed-field" id="rf-designrow" ${voiced(r?.kind || "character") ? "" : "hidden"}>Their voice — designed from this description, then used for every line they say
         <textarea id="rf-vdesign" rows="2" placeholder="Empty = written from the description above (gender, age, pitch, timbre, pace, accent)">${esc(r?.voice_design || "")}</textarea>
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">${r ? `<button class="ed-btn sm" type="button" id="rf-design">✨ ${r.voice_designed ? "Design a new voice" : "Design this voice"}</button>` : ""}<span class="ed-note" id="rf-vstate">${r?.voice_pending ? "🎙 designing their voice…" : r?.voice_designed ? "🎙 their designed voice is in use" : r?.voice ? "🎙 your voice sample is in use" : r?.speaker ? "🎙 a preset voice is in use" : (r ? "" : "Designed automatically when you save")}</span></div></div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px">${r ? `<button class="ed-btn sm" type="button" id="rf-design">✨ ${r.voice_designed ? "Design a new voice" : "Design this voice"}</button>` : ""}${r && r.voice_designed ? `<button class="ed-btn sm" type="button" id="rf-lively" title="Same voice, more expressive: a new sample in their own attitude. Their lines are voiced again.">🎭 Make it livelier</button>` : ""}<span class="ed-note" id="rf-vstate">${r?.voice_pending ? "🎙 designing their voice…" : r?.voice_designed ? "🎙 their designed voice is in use" : r?.voice ? "🎙 your voice sample is in use" : r?.speaker ? "🎙 a preset voice is in use" : (r ? "" : "Designed automatically when you save")}</span></div></div>
       <div class="ed-row2" id="rf-voicerow" ${voiced(r?.kind || "character") ? "" : "hidden"}><label class="ed-field">…or a preset voice<select id="rf-speaker"><option value="">— their own designed voice —</option>${S.speakers.map((s) => `<option value="${esc(s)}" ${r?.speaker === s ? "selected" : ""}>${esc(voiceLabel(s))}</option>`).join("")}</select></label>
       <label class="ed-field">…or a voice sample to clone<div class="ed-drop" id="rf-voice">${r?.voice ? "🎙 sample saved — click to replace" : "5–30 s of clear speech"}</div><input type="file" id="rf-voicefile" accept="audio/*" hidden></label></div>
       ${r?.voice ? `<audio src="${esc(r.voice)}" controls style="width:100%"></audio>` : ""}
@@ -479,6 +483,12 @@
       const b = $("rf-design"); b.disabled = true;
       try { await saveRef(); const d = await api(`/api/editor/${PID}/refs/${r.id}/design-voice`, {voice: $("rf-vdesign").value.trim(), redo: true});
         $("rf-vdesign").value = d.voice || $("rf-vdesign").value; $("rf-vstate").textContent = "🎙 designing their voice… their lines follow it automatically"; toast("Designing the voice"); load(true); }
+      catch (e) { toast(e.message); } finally { b.disabled = false; }
+    };
+    if ($("rf-lively")) $("rf-lively").onclick = async () => {
+      const b = $("rf-lively"); b.disabled = true;
+      try { const d = await api(`/api/editor/${PID}/refs/${r.id}/design-voice`, {expressive: true});
+        $("rf-vstate").textContent = "🎭 making their voice livelier… their lines follow it automatically"; toast("Making the voice livelier"); load(true); }
       catch (e) { toast(e.message); } finally { b.disabled = false; }
     };
     const ANG = r && r.kind === "location" ? {wide: "Wide", reverse: "Reverse", detail: "Detail", aerial: "Aerial"} : {three_quarter: "¾ view", side: "Side", back: "Back", face: "Face"};

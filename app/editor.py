@@ -1002,15 +1002,19 @@ def _insert_clip(pid: str, track: str, *, name: str, source_kind: str, source_id
 
 async def add_dialogue(project, user: auth.User, ref_id: str | None, text: str, start_s: float,
                        instruct: str = "", language: str | None = None,
-                       use_in_video: bool = True, speaker: str | None = None) -> str:
+                       use_in_video: bool = True, speaker: str | None = None,
+                       beats: list | None = None) -> str:
     """A line spoken by a character: their voice sample is cloned, or their preset
     speaker is used. Lands on the dialogue track when the speech is ready."""
     pid = project["id"]
+    beats = speech.clean_beats(beats)
+    if beats:
+        text = " ".join(b["text"] for b in beats)
     text = (text or "").strip()
     if not text:
         raise HTTPException(400, "what should they say?")
     ref = _ref(pid, ref_id) if ref_id else None
-    sid = await _speak(user, ref, text, instruct, language, speaker)
+    sid = await _speak(user, ref, text, instruct, language, speaker, beats=beats)
     name = f"{ref['name']}: {text}" if ref else text
     return _insert_clip(pid, "dialogue", name=name, source_kind="speech", source_id=sid,
                         status="pending", start_s=start_s, use_in_video=use_in_video,
@@ -1018,7 +1022,8 @@ async def add_dialogue(project, user: auth.User, ref_id: str | None, text: str, 
 
 
 async def _speak(user: auth.User, ref, text: str, instruct: str = "",
-                 language: str | None = None, speaker: str | None = None) -> str:
+                 language: str | None = None, speaker: str | None = None,
+                 beats: list | None = None) -> str:
     """Voice one line in a character's voice: their sample cloned, their preset, or a
     Hindi-only preset cloned from its own clip for other languages. Returns the speech id."""
     reference = Path(ref["voice_path"]).read_bytes() if ref and ref["voice_path"] and \
@@ -1039,17 +1044,58 @@ async def _speak(user: auth.User, ref, text: str, instruct: str = "",
             # ~2 s, word-perfect. A "Hindi" clone routes to VoxCPM2, which speaks whatever
             # text it is given (the tag only picks the engine).
             language = "Hindi"
+    # The line's direction goes with it for every voice (2026-11-30: it was dropped for cloned
+    # voices -- 90 of 109 lines -- and the roast came out robotic). A directed clone runs on
+    # VoxCPM2, which keeps the voice and follows the direction (speech.uses_voxcpm).
     ids = await speech.create(user, text, speaker=None if reference else voice,
-                              language=language, instruct=None if reference else (instruct or None),
-                              reference=reference, reference_text=reference_text)
+                              language=language, instruct=instruct or None,
+                              reference=reference, reference_text=reference_text,
+                              beats=beats or None)
     return ids[0]
 
 
+def edit_line(project, clip_id: str, instruct: str | None = None, beats: list | None = None) -> None:
+    """Change how a line is performed -- its direction, or its split into beats -- and voice it
+    again. The words stay: beats must say the same words (2026-11-30, re-directing the roast's
+    lines after "so robotic!")."""
+    pid = project["id"]
+    c = _clip(pid, clip_id)
+    if c["track"] != "dialogue" or c["source_kind"] != "speech" or not c["text"]:
+        raise HTTPException(400, "only a spoken line can be re-directed")
+    b = speech.clean_beats(beats) if beats is not None else None
+    words = lambda t: re.sub(r"[^\w']+", " ", (t or "").lower()).split()     # noqa: E731
+    if b and words(" ".join(x["text"] for x in b)) != words(c["text"]):
+        raise HTTPException(400, "the beats must say exactly the line's words (only split them "
+                                 "and change punctuation); to change the words, delete the line "
+                                 "and add a new one")
+    if instruct is None and b is None:
+        raise HTTPException(400, "give a new delivery (instruct) or beats")
+    new_instruct = (" | ".join(x["instruct"] or "-" for x in b) if b else
+                    str(instruct if instruct is not None else c["instruct"] or ""))[:300]
+    db.run("UPDATE prod_clips SET instruct=?, beats=?, status='script', auto=1, error=NULL, "
+           "updated_at=? WHERE id=?",
+           (new_instruct, json.dumps(b) if b else ("" if b is not None else c["beats"]), db.now(),
+            clip_id))
+    _touch(pid)
+
+
+def _beats_text(d: dict) -> None:
+    """A line given only as beats gets its text from them (the beats are the performance of
+    those exact words)."""
+    if isinstance(d, dict) and not (d.get("text") or d.get("line")) and isinstance(d.get("beats"), list):
+        d["text"] = " ".join(str((b or {}).get("text") or "").strip() for b in d["beats"]
+                             if isinstance(b, dict)).strip()
+
+
 def add_script(project, shot_id: str, text: str, ref_id: str | None = None, instruct: str = "",
-               offset_s: float | None = None, auto: bool = True) -> str:
+               offset_s: float | None = None, auto: bool = True, beats: list | None = None) -> str:
     """A line of the script under a shot, not voiced yet: it shows on the dialogue track
     and is voiced in the character's voice (automatically when `auto`)."""
     pid = project["id"]
+    beats = speech.clean_beats(beats)
+    if beats:
+        text = " ".join(b["text"] for b in beats)
+        instruct = instruct or " | ".join(b["instruct"] or "-" for b in beats)
     text = (text or "").strip()
     if not text:
         raise HTTPException(400, "the line is empty")
@@ -1063,13 +1109,13 @@ def add_script(project, shot_id: str, text: str, ref_id: str | None = None, inst
         at = max(ends) + 0.3 if ends else start + 0.3
     else:
         at = start + max(0.0, float(offset_s))
-    estimate = round(max(1.0, len(text.split()) / 2.6 + 0.4), 1)
+    estimate = round(max(1.0, len(text.split()) / 2.6 + 0.4 + sum(b["pause"] for b in beats)), 1)
     ref = db.one("SELECT name FROM prod_refs WHERE id=?", (ref_id,)) if ref_id else None
     cid = _insert_clip(pid, "dialogue", name=f"{ref['name']}: {text}" if ref else text,
                        source_kind="speech", status="script", start_s=at, use_in_video=True,
                        ref_id=ref_id, text=text, duration_s=estimate)
-    db.run("UPDATE prod_clips SET instruct=?, auto=? WHERE id=?",
-           (instruct[:300], 1 if auto else 0, cid))
+    db.run("UPDATE prod_clips SET instruct=?, auto=?, beats=? WHERE id=?",
+           (instruct[:300], 1 if auto else 0, json.dumps(beats) if beats else "", cid))
     return cid
 
 
@@ -1085,7 +1131,8 @@ async def voice_script(project, user: auth.User, clip_id: str) -> None:
         if not ref["voice_auto"]:
             db.run("UPDATE prod_refs SET voice_auto=1 WHERE id=?", (ref["id"],))
         return
-    sid = await _speak(user, ref, c["text"], c["instruct"] or "")
+    sid = await _speak(user, ref, c["text"], c["instruct"] or "",
+                       beats=_jl(c["beats"], []) if "beats" in c.keys() else None)
     db.run("UPDATE prod_clips SET source_id=?, status='pending', duration_s=NULL, auto=0, error=NULL, "
            "updated_at=? WHERE id=?", (sid, db.now(), clip_id))
     _touch(project["id"])
@@ -1119,10 +1166,17 @@ character description. START with the gender and age in plain words ("A woman in
 unless the description clearly says otherwise; a man's is low or medium.
 One or two sentences, at most 50 words, covering: gender, age, pitch
 (low/medium/high), timbre (e.g. warm, husky, bright, breathy, resonant), pace, accent (only when
-the story's setting implies one, e.g. "a soft Indian English accent"), and the emotional colour
-of how they usually speak. Describe the VOICE only: no looks, no clothes, no names.
+the story's setting implies one, e.g. "a soft Indian English accent"), and their usual ATTITUDE
+and how lively they sound ("smug and playful, lots of pitch movement", "gentle but animated",
+"gruff, clipped, impatient"). Avoid "calm, steady, even" unless the character truly is flat:
+every line they say copies the delivery of this voice's sample, so a flat voice makes every
+line flat. Describe the VOICE only: no looks, no clothes, no names.
 A baby or an animal that does not talk: describe the sound they would make.
-Answer with JSON: {"voice": "..."}"""
+Also write `sample`: what they say in their voice sample, 2-4 sentences (8-15 seconds) IN
+CHARACTER and in their attitude, in English: one sentence at their usual energy, one question,
+one exclamation or a spoken laugh ("Ha!"). Plain words only, no stage directions, no names of
+real people.
+Answer with JSON: {"voice": "...", "sample": "..."}"""
 
 
 def revoice_lines(ref_id: str) -> int:
@@ -1155,36 +1209,64 @@ def _guess_brief(r) -> str:
     who = "woman" if female else "man"
     age = "elderly " if old else ("young " if child else "adult ")
     pitch = ("a warm, medium-high" if female else "a warm, low") + " voice"
-    return f"An {age}{who} with {pitch}, clear and natural, speaking at a calm, steady pace."
+    return f"An {age}{who} with {pitch}, clear and natural, warm and animated, with natural pitch movement."
+
+
+REWRITE = "REWRITE:"       # voice_design prefix: make this voice livelier on its next design
 
 
 async def voice_brief(project, r) -> str:
     """The voice description: the planner's (stored on the reference) or written now by the
     small CPU model from the character description; a rule-based guess as the last resort."""
-    if (r["voice_design"] or "").strip() and r["voice_design"] != "off":
-        return r["voice_design"].strip()
+    brief, _ = await voice_plan(project, r)
+    return brief
+
+
+async def voice_plan(project, r, brief: str | None = None) -> tuple[str, str | None]:
+    """(voice description, what the sample says). A given or stored description is kept; the
+    sample is written in character for it (2026-11-30: the samples said "Listen closely, for
+    this is how I speak: steady and true" -- every cloned line copied that flat delivery).
+    A description stored with the REWRITE prefix is rewritten livelier, keeping who they are."""
+    stored = (r["voice_design"] or "").strip()
+    hint = ""
+    if not brief and stored.startswith(REWRITE):
+        hint = stored[len(REWRITE):].strip()
+    elif not brief and stored and stored != "off":
+        brief = stored
     from app import agent
+    ask = (f"Story setting (excerpt): {(project['story'] or '')[:700]}\n\n"
+           f"Character: {r['name']}\nDescription: {r['description'] or '(none)'}")
+    if brief:
+        ask += f"\n\nTheir voice is already decided -- keep it, answer it back as `voice`: {brief}"
+    elif hint:
+        ask += (f"\n\nTheir current voice: {hint}\nKeep the same gender, age, pitch, timbre and "
+                f"accent, but give them a lively, expressive attitude that fits the character.")
     try:
         res = await agent._ollama("/api/chat", {
             "model": cfg.EXECUTOR_MODEL, "stream": False, "think": False,
-            "format": {"type": "object", "properties": {"voice": {"type": "string"}},
-                       "required": ["voice"]},
+            "format": {"type": "object", "properties": {"voice": {"type": "string"},
+                                                        "sample": {"type": "string"}},
+                       "required": ["voice", "sample"]},
             "messages": [{"role": "system", "content": VOICE_BRIEF_RULES},
-                         {"role": "user", "content":
-                          f"Story setting (excerpt): {(project['story'] or '')[:700]}\n\n"
-                          f"Character: {r['name']}\nDescription: {r['description'] or '(none)'}"}],
+                         {"role": "user", "content": ask}],
             "options": {"num_gpu": 0, "num_thread": cfg.EXECUTOR_THREADS, "num_ctx": 4096,
                         "temperature": 0.3}}, timeout=240)
-        voice = (agent._parse_json((res.get("message") or {}).get("content", "")) or {}).get("voice")
+        out = agent._parse_json((res.get("message") or {}).get("content", "")) or {}
+        voice = brief or out.get("voice")
+        sample = " ".join(str(out.get("sample") or "").split())
+        if not (sample.isascii() and 60 <= len(sample) <= 420 and "[" not in sample):
+            sample = None
         if voice and len(voice) > 20:
-            return " ".join(voice.split())[:600]
+            return " ".join(voice.split())[:600], sample
     except Exception as exc:                                   # noqa: BLE001
         log.warning("voice brief for %s by the CPU model failed: %s", r["name"], exc)
-    return _guess_brief(r)
+    return (brief or hint or _guess_brief(r)), None
 
 
-NEUTRAL_SAMPLE = ("Listen closely, for this is how I speak: steady and true. Some words come "
-                  "easily, and some must be weighed before they are said.")
+# The fallback sample says a statement, a question and an exclamation with a laugh, so the clone
+# hears the voice move (the old "steady and true" sentence taught every clone to be flat).
+NEUTRAL_SAMPLE = ("Oh, you want to hear how I sound? Well... here it is. Some days I'm quiet, and "
+                  "some days I just can't stop talking. Ha! Which one do you think today is?")
 
 
 def _sample_text(pid: str, r) -> str:
@@ -1235,8 +1317,8 @@ async def design_voice(project, user: auth.User, ref_id: str, brief: str | None 
     r = _ref(project["id"], ref_id)
     if r["kind"] not in VOICE_KINDS:
         raise HTTPException(400, "only characters and voices have a voice")
-    brief = " ".join((brief or "").split()) or await voice_brief(project, r)
-    sid = (await speech.create(user, _sample_text(project["id"], r), design=brief,
+    brief, sample = await voice_plan(project, r, " ".join((brief or "").split()) or None)
+    sid = (await speech.create(user, sample or _sample_text(project["id"], r), design=brief,
                                language="English"))[0]
     db.run("UPDATE prod_refs SET voice_design=?, voice_job=?, voice_auto=1 WHERE id=?",
            (brief[:700], sid, ref_id))
@@ -4328,7 +4410,10 @@ def apply_changes(project, user: auth.User, changes: list, guard: bool = False) 
         elif op == "add_line":
             add_script(project, rid(c.get("shot_id")), c.get("text", ""),
                        rref(c.get("ref_id")) if c.get("ref_id") else None,
-                       c.get("instruct") or c.get("delivery") or "", c.get("offset_s"))
+                       c.get("instruct") or c.get("delivery") or "", c.get("offset_s"),
+                       beats=c.get("beats"))
+        elif op == "edit_line":
+            edit_line(project, c.get("clip_id"), c.get("instruct", c.get("delivery")), c.get("beats"))
         elif op == "use_frame":
             r = use_frame(project, user, rid(c.get("from_shot_id")), c.get("at", "last"),
                           rid(c.get("to_shot_id")) if c.get("to_shot_id") else None,
@@ -4580,6 +4665,7 @@ def state(project, base: str) -> dict:
                                         "status", "error", "start_s", "trim_s", "duration_s",
                                         "source_s", "gain_db", "fade_in", "fade_out", "ref_id",
                                         "text", "instruct", "auto")} |
+                     {"beats": _jl(c["beats"], [])} |
                      {"use_in_video": bool(c["use_in_video"]),
                       "url": f"/api/editor/{pid}/clips/{c['id']}/audio" if c["path"] else None})
     ref_views = []
@@ -4775,7 +4861,9 @@ def describe_for_agent(project_id: str, focus_shot: str | None = None, compact: 
                          f"{'SCRIPT(not voiced yet) ' if c['status'] == 'script' else ''}"
                          f"{(c['duration_s'] or 0):g}s gain {c['gain_db']:g}dB "
                          f"{'USE-IN-VIDEO ' if c['use_in_video'] else ''}{c['status']} "
-                         f"\"{c['name'][:80]}\"")
+                         f"\"{c['name'][:80]}\""
+                         + (f" delivery: {c['instruct'][:120]}" if c['track'] == 'dialogue' and c['instruct'] else "")
+                         + (" (in beats)" if c['beats'] else ""))
     mix = _mix(project)
     lines.append("Mix: " + ", ".join(f"{t} {mix[t]['gain_db']:g}dB{' muted' if mix[t]['mute'] else ''}"
                                      for t in ("dialogue", "ambience", "music", "shot")) +
@@ -4892,6 +4980,8 @@ def storyboard_changes(project_id: str, args: dict) -> list:
                 continue
             refs = [names.get(name_key(n), n) for n in sh.get("refs") or sh.get("characters") or []] \
                 or cast
+            for d in (sh.get("dialogue") or sh.get("lines") or []):
+                _beats_text(d)
             lines = [d for d in (sh.get("dialogue") or sh.get("lines") or []) if isinstance(d, dict)
                      and (d.get("text") or d.get("line"))]
             shot = {"op": "add_shot", "key": f"s{si}_{hi}", "scene_id": key,
@@ -4916,7 +5006,8 @@ def storyboard_changes(project_id: str, args: dict) -> list:
                 who = name_key(d.get("speaker") or d.get("character") or "")
                 changes.append({"op": "add_line", "shot_id": f"s{si}_{hi}",
                                 "ref_id": names.get(who), "text": d.get("text") or d.get("line"),
-                                "instruct": d.get("delivery") or d.get("instruct") or ""})
+                                "instruct": d.get("delivery") or d.get("instruct") or "",
+                                **({"beats": d["beats"]} if isinstance(d.get("beats"), list) else {})})
     return changes
 
 
@@ -5204,8 +5295,9 @@ async def _t_dialogue(user, args, base):
     if args.get("ref_id"):
         _gate(project["id"], [resolve_ref(project["id"], str(args["ref_id"])) or args["ref_id"]], "voice")
     cid = await add_dialogue(project, user, args.get("ref_id"), str(args.get("text") or ""),
-                             float(start or 0), str(args.get("instruct") or ""),
-                             args.get("language"), True, args.get("speaker"))
+                             float(start or 0), str(args.get("instruct") or args.get("delivery") or ""),
+                             args.get("language"), True, args.get("speaker"),
+                             beats=args.get("beats") if isinstance(args.get("beats"), list) else None)
     out = {"clip_id": cid, "status": "voicing (ready in about 15-60 s)"}
     shot_id = args.get("shot_id")
     if shot_id and args.get("video", True):
@@ -5290,6 +5382,7 @@ def _t_lines(user, args, base):
     pid = project["id"]
     added, problems, lipsync = 0, [], set()
     for i, ln in enumerate(args.get("lines") or []):
+        _beats_text(ln)
         if not isinstance(ln, dict) or not (ln.get("text") or ln.get("line")) or not ln.get("shot_id"):
             problems.append(f"line {i + 1}: needs shot_id and text")
             continue
@@ -5308,9 +5401,10 @@ def _t_lines(user, args, base):
         try:
             shot = _shot(pid, str(ln["shot_id"]))
             add_script(db.one("SELECT * FROM projects WHERE id=?", (pid,)), shot["id"],
-                       str(ln.get("text") or ln.get("line")), ref_id,
+                       str(ln.get("text") or ln.get("line") or ""), ref_id,
                        str(ln.get("delivery") or ln.get("instruct") or ""),
-                       auto=args.get("voice", True) is not False)
+                       auto=args.get("voice", True) is not False,
+                       beats=ln.get("beats") if isinstance(ln.get("beats"), list) else None)
             added += 1
             # A character in the shot speaking on camera: its video is made from the voice.
             # Talking shots (InfiniteTalk) already are; they stay as they are (2026-11-26: a
@@ -5408,6 +5502,9 @@ async def _t_design_voice(user, args, base):
     if not rid:
         raise HTTPException(404, "no such character in this production")
     r = _ref(project["id"], rid)
+    if args.get("expressive") and not args.get("voice"):
+        db.run("UPDATE prod_refs SET voice_design=?, voice_path=NULL, voice_text=NULL, speaker=NULL "
+               "WHERE id=?", (REWRITE + " " + (r["voice_design"] or "").replace(REWRITE, "").strip(), rid))
     if args.get("voice") and r["voice_path"]:
         db.run("UPDATE prod_refs SET voice_path=NULL, voice_text=NULL, speaker=NULL WHERE id=?", (rid,))
     sid = await design_voice(project, user, rid, str(args.get("voice") or "") or None)
@@ -5560,7 +5657,9 @@ AGENT_TOOLS = {
                         "delete_ref{ref_id, replace_with?} (a character who speaks or is in shots "
                         "is only deleted with replace_with, which hands them to the new one); "
                         "add_line{shot_id,ref_id,text,"
-                        "instruct}. REMOVING something is delete_scene/delete_shot/delete_ref/"
+                        "instruct, beats?:[{text,delivery,pause}]}; edit_line{clip_id, instruct?, "
+                        "beats?} (a voiced line's direction, or split into beats -- same words; it "
+                        "is voiced again). REMOVING something is delete_scene/delete_shot/delete_ref/"
                         "delete_clip -- an edit_* with no fields to change does nothing and fails. "
                         "refs and ref_id may be given by the reference's NAME. A new "
                         "scene/shot/ref may be given a `key` and "
@@ -5591,7 +5690,8 @@ AGENT_TOOLS = {
                        "differs from their usual), shots:[{title, framing, seconds, prompt, make, "
                        "refs, wear (only where it differs from the scene), "
                        "continues (true when it is one continuous take with the shot before), "
-                       "dialogue:[{speaker: character name or 'Narrator', text, delivery}]}]} "
+                       "dialogue:[{speaker: character name or 'Narrator', text, delivery, "
+                       "beats?: [{text, delivery, pause}] when the feeling changes within the line}]}]} "
                        "(shots inherit the scene's refs; every line of the script goes in "
                        "`dialogue` of the shot where it is said, word for word)"},
             "proposal_title": {"type": "string"}, "summary": {"type": "string"}}},
@@ -5711,8 +5811,12 @@ AGENT_TOOLS = {
             "shot_id": {"type": "string", "description": "place it at this shot's start"},
             "start_s": {"type": "number", "description": "or an exact time on the timeline"},
             "offset_s": {"type": "number"}, "instruct": {"type": "string",
-                                                         "description": "delivery, e.g. 'weeping, "
-                                                                        "broken voice'"},
+                                                         "description": "the delivery: 4-12 plain "
+                                                                        "voice words, e.g. 'Mock outrage, "
+                                                                        "loud and fast, rising pitch.'"},
+            "beats": {"type": "array", "items": {"type": "object"}, "description":
+                      "instead of text, when the feeling changes within the line: [{text, "
+                      "delivery, pause (s of silence before it)}] -- see WRITING LINES"},
             "speaker": {"type": "string"}, "language": {"type": "string"},
             "video": {"type": "boolean", "description": "default true with shot_id: after the "
                                                         "voice is made, generate that shot's video "
@@ -5743,7 +5847,8 @@ AGENT_TOOLS = {
             **_PID,
             "lines": {"type": "array", "items": {"type": "object"}, "description":
                       "in order: {shot_id, speaker: character name or 'Narrator', text (word for "
-                      "word from the story), delivery}"},
+                      "word from the story), delivery, beats? ([{text, delivery, pause}] when the "
+                      "feeling changes within the line -- the story's words, split)}"},
             "voice": {"type": "boolean", "description": "default true: voice them now"}}},
         "description": "Put the script's dialogue and narration under the shots where they are "
                        "said (shots that already exist). They are voiced automatically in each "
@@ -5780,7 +5885,10 @@ AGENT_TOOLS = {
         "schema": {"type": "object", "required": ["project_id", "ref"], "properties": {
             **_PID, "ref": {"type": "string", "description": "the character's NAME (or ref_id)"},
             "voice": {"type": "string", "description": "voice description: gender, age, pitch, "
-                      "timbre, pace, accent, emotion (omit = from the character description)"}}},
+                      "timbre, pace, accent, their usual attitude and how lively (omit = from the "
+                      "character description)"},
+            "expressive": {"type": "boolean", "description": "true: the SAME voice made livelier "
+                           "(new expressive sample); use when their lines sound flat/robotic"}}},
         "description": "Design (or redesign) a character's own voice from a description "
                        "(Qwen3-TTS VoiceDesign). Characters get one automatically when created; "
                        "use this when the person wants a different voice. Their lines are "
@@ -6277,6 +6385,11 @@ async def api_design_voice(pid: str, rid: str, request: Request):
     b = await _body(request)
     r = _ref(pid, rid)
     brief = str(b.get("voice") or "").strip()
+    if b.get("expressive") and not brief:
+        # Livelier, same person: the description is rewritten from the current one.
+        db.run("UPDATE prod_refs SET voice_design=? WHERE id=?",
+               (REWRITE + " " + (r["voice_design"] or "").replace(REWRITE, "").strip(), rid))
+        b["redo"] = True
     if b.get("redo") or brief:
         # A new design: the old sample and preset go; lines follow the new voice.
         db.run("UPDATE prod_refs SET voice_path=NULL, voice_text=NULL, speaker=NULL WHERE id=?",
@@ -6296,6 +6409,12 @@ async def api_design_voices(pid: str, request: Request):
     b = await _body(request)
     n = 0
     for r in db.query("SELECT * FROM prod_refs WHERE project_id=?", (pid,)):
+        if b.get("expressive") and r["kind"] in VOICE_KINDS and r["voice_path"] and \
+                (r["voice_design"] or "") not in ("", "off") and not r["voice_job"]:
+            # Every designed voice made livelier (same person); their lines follow.
+            db.run("UPDATE prod_refs SET voice_design=?, voice_path=NULL, voice_text=NULL WHERE id=?",
+                   (REWRITE + " " + r["voice_design"].replace(REWRITE, "").strip(), r["id"]))
+            r = _ref(pid, r["id"])
         if b.get("replace_presets") and r["kind"] in VOICE_KINDS and r["speaker"] \
                 and not r["voice_path"]:
             db.run("UPDATE prod_refs SET speaker=NULL WHERE id=?", (r["id"],))

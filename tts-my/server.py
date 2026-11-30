@@ -229,6 +229,103 @@ def _synth(m, text: str, seed, *, prefix: str = "", **ref) -> tuple[np.ndarray, 
     return out, sr
 
 
+def _f0(out: np.ndarray, sr: int) -> np.ndarray:
+    import librosa
+    y = librosa.resample(out, orig_sr=sr, target_sr=16000) if sr != 16000 else out
+    f0, voiced, _ = librosa.pyin(y, fmin=60, fmax=450, sr=16000, frame_length=1024)
+    return f0[voiced & ~np.isnan(f0)]
+
+
+def ref_pitch(path: str) -> float | None:
+    """The voice sample's typical pitch (Hz), to keep takes in the character's voice."""
+    try:
+        wav, sr = sf.read(path, dtype="float32", always_2d=False)
+        if wav.ndim == 2:
+            wav = wav.mean(axis=1)
+        f0 = _f0(wav, sr)
+        return float(np.median(f0)) if f0.size >= 10 else None
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def liveliness(out: np.ndarray, sr: int) -> float:
+    """How much the pitch moves (standard deviation in semitones over voiced frames): the
+    measure that separated flat from lively takes on the studio's comedy lines (2026-11-30:
+    3.1-3.4 st flat, 4.7-5.9 st lively)."""
+    import librosa
+    y = librosa.resample(out, orig_sr=sr, target_sr=16000) if sr != 16000 else out
+    f0, voiced, _ = librosa.pyin(y, fmin=60, fmax=450, sr=16000, frame_length=1024)
+    f0 = f0[voiced & ~np.isnan(f0)]
+    if f0.size < 10:
+        return 0.0
+    return float(np.std(12 * np.log2(f0 / np.median(f0))))
+
+
+def _best_of(m, n: int, make, ref_hz: float | None = None) -> tuple[np.ndarray, int]:
+    """n takes (different seeds) and keep the liveliest that is still the character's voice.
+
+    Dropped first: a take much longer than the others (the model looping or mumbling), and a take
+    whose typical pitch is more than 3 semitones from the voice sample's (2026-11-30: picking by
+    liveliness alone chose a take at 214 Hz for a 161 Hz voice -- livelier, but someone else)."""
+    takes = [make(m, i) for i in range(n)]
+    if n == 1:
+        return takes[0]
+    lens = sorted(len(t[0]) for t in takes)
+    mid = lens[len(lens) // 2]
+    ok = [t for t in takes if len(t[0]) <= mid * 1.35] or takes
+    scored = []
+    for t in ok:
+        f0 = _f0(*t)
+        live = float(np.std(12 * np.log2(f0 / np.median(f0)))) if f0.size >= 10 else 0.0
+        off = abs(12 * np.log2(np.median(f0) / ref_hz)) if (ref_hz and f0.size >= 10) else 0.0
+        scored.append((live, off, t))
+    near = [x for x in scored if x[1] <= 3.0] or [min(scored, key=lambda x: x[1])]
+    log.warning("best of %d takes: liveliness %s, pitch off the voice %s st", n,
+                ", ".join(f"{x[0]:.2f}" for x in scored), ", ".join(f"{x[1]:.1f}" for x in scored))
+    return max(near, key=lambda x: x[0])[2]
+
+
+def parse_beats(raw: str | None) -> list[dict]:
+    """A line performed in beats: [{text, instruct, pause}] -- each beat its own direction, and
+    `pause` seconds of silence BEFORE it (the gap before a punchline). Empty = not in beats."""
+    if not raw:
+        return []
+    try:
+        items = json.loads(raw)
+    except ValueError:
+        raise HTTPException(422, "beats must be JSON: [{text, instruct, pause}]")
+    out = []
+    for b in items if isinstance(items, list) else []:
+        t = " ".join(str((b or {}).get("text") or "").split())
+        if t:
+            out.append({"text": t[:600],
+                        "instruct": re.sub(r"[()]", "", str(b.get("instruct") or "")).strip()[:200],
+                        "pause": max(0.0, min(2.0, float(b.get("pause") or 0)))})
+    if len(out) > 12:
+        raise HTTPException(422, "at most 12 beats in one line")
+    return out
+
+
+def _beats(m, beats: list[dict], n: int, base: int, **ref) -> tuple[np.ndarray, int]:
+    """Voice each beat with its own direction (best of n takes each) and join them with their
+    pauses, into one clip."""
+    sr = int(m.tts_model.sample_rate)
+    ref_hz = ref_pitch(ref["reference_wav_path"]) if n > 1 and ref.get("reference_wav_path") else None
+    pieces = []
+    for k, b in enumerate(beats):
+        if k and b["pause"] > 0:
+            pieces.append(np.zeros(int(b["pause"] * sr), dtype=np.float32))
+        elif k:
+            pieces.append(np.zeros(int(0.12 * sr), dtype=np.float32))
+        prefix = f"({b['instruct']})" if b["instruct"] else ""
+        w, _ = _best_of(m, n, lambda mm, i: _synth(mm, b["text"], base + 1000 * k + 101 * i,
+                                                   prefix=prefix, **ref), ref_hz)
+        pieces.append(w)
+    out = np.concatenate(pieces) if pieces else np.zeros(sr, dtype=np.float32)
+    peak = float(np.max(np.abs(out))) if out.size else 0.0
+    return (out * (0.98 / peak) if peak > 0.99 else out), sr
+
+
 async def _render(fn, keep: bool = False) -> Response:
     try:
         out, sr = await asyncio.wait_for(asyncio.to_thread(E.run, fn, keep), TIMEOUT)
@@ -257,6 +354,7 @@ class Speak(BaseModel):
     top_p: float | None = None
     seed: int | None = None
     keep: bool = False                   # keep the model loaded: more lines are coming
+    beats: list[dict] | None = None      # [{text, instruct, pause}]: see parse_beats
 
 
 @app.post("/unload")
@@ -273,6 +371,10 @@ async def speak(req: Speak):
         raise HTTPException(422, f"speaker must be one of {', '.join(SPEAKERS)}")
     ref = str(PRESET_DIR / f"{speaker}.wav")
     instruct = re.sub(r"[()]", "", (req.instruct or "")).strip()[:300]
+    parts = parse_beats(json.dumps(req.beats)) if req.beats else []
+    if parts:
+        base = int(req.seed) if req.seed is not None else int.from_bytes(os.urandom(3), "big")
+        return await _render(lambda m: _beats(m, parts, 2, base, reference_wav_path=ref), req.keep)
     if instruct:
         # Continuation would copy the preset's delivery and override the instruction.
         kw = {"prefix": f"({instruct})", "reference_wav_path": ref}
@@ -302,13 +404,26 @@ async def clone(text: str = Form(...), reference_audio: UploadFile = File(...),
                 mode: str = Form("style"), temperature: float | None = Form(None),
                 top_p: float | None = Form(None), top_k: int | None = Form(None),
                 repetition_penalty: float | None = Form(None), seed: int | None = Form(None),
-                keep: bool = Form(False)):
-    """The clip's voice speaking Burmese. Reference audio only (see the module
-    docstring); reference_text and mode are accepted and ignored."""
+                keep: bool = Form(False), instruct: str | None = Form(None),
+                takes: int = Form(1), beats: str | None = Form(None)):
+    """The clip's voice speaking the text. Reference audio only (see the module docstring);
+    reference_text and mode are accepted and ignored. `instruct` is a short delivery direction
+    ("dry and flat, low pitch, quiet"), given to VoxCPM2 as a parenthesised prefix -- it is not
+    spoken (checked with Whisper, 2026-11-30). `takes` (1-3): make that many and keep the
+    liveliest."""
     text = _text(text)
+    instruct = re.sub(r"[()]", "", (instruct or "")).strip()[:200]
+    prefix = f"({instruct})" if instruct else ""
+    n = max(1, min(3, int(takes or 1)))
+    base = int(seed) if seed is not None else int.from_bytes(os.urandom(3), "big")
+    parts = parse_beats(beats)
     raw = await reference_audio.read(MAX_REF_BYTES + 1)
     if len(raw) > MAX_REF_BYTES:
         raise HTTPException(413, "the reference clip is over 20 MB")
     with tempfile.TemporaryDirectory() as tmp:
         ref = _reference_file(raw, tmp)
-        return await _render(lambda m: _synth(m, text, seed, reference_wav_path=ref), keep)
+        if parts:
+            return await _render(lambda m: _beats(m, parts, n, base, reference_wav_path=ref), keep)
+        ref_hz = ref_pitch(ref) if n > 1 else None
+        return await _render(lambda m: _best_of(m, n, lambda mm, i: _synth(
+            mm, text, base + 101 * i, prefix=prefix, reference_wav_path=ref), ref_hz), keep)

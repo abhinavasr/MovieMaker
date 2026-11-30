@@ -130,15 +130,23 @@ def _resolve_language(language: str, text: str, speaker: str | None) -> str:
     return language
 
 
-def uses_voxcpm(language: str, voice: str | None = None) -> bool:
-    """VoxCPM2 (tts-my) for Burmese, the Hindi presets and Hindi clones; Qwen otherwise."""
+def uses_voxcpm(language: str, voice: str | None = None, instruct: str | None = None) -> bool:
+    """VoxCPM2 (tts-my) for Burmese, the Hindi presets, Hindi clones, and any clone with a
+    delivery direction; Qwen otherwise.
+
+    2026-11-30 ("so robotic!"): Qwen3-TTS's clone mode takes no direction, so every cloned
+    line copied its sample's flat delivery and the planner's notes were dropped. VoxCPM2 clones
+    the same voice AND follows a short direction (measured on the roast: the voice kept its
+    pitch, 117-130 Hz vs 124, and the lines moved more)."""
     if language == BURMESE or _is(voice, HINDI_SPEAKERS):
+        return True
+    if voice == "clone" and (instruct or "").strip():
         return True
     return language == HINDI and voice == "clone"
 
 
-def engine_url(language: str, voice: str | None = None) -> str:
-    return cfg.TTS_MY_URL if uses_voxcpm(language, voice) else cfg.TTS_URL
+def engine_url(language: str, voice: str | None = None, instruct: str | None = None) -> str:
+    return cfg.TTS_MY_URL if uses_voxcpm(language, voice, instruct) else cfg.TTS_URL
 
 
 def engine_language(language: str, voice: str | None = None) -> str:
@@ -221,11 +229,30 @@ async def transcribe(raw: bytes) -> dict:
     return resp.json()
 
 
+def clean_beats(beats) -> list[dict]:
+    """[{text, instruct|delivery, pause}] -> at most 12 non-empty beats; [] when not in beats."""
+    out = []
+    for b in beats if isinstance(beats, list) else []:
+        if not isinstance(b, dict):
+            continue
+        t = " ".join(str(b.get("text") or "").split())
+        if not t:
+            continue
+        try:
+            pause = max(0.0, min(2.0, float(b.get("pause") or b.get("pause_before") or 0)))
+        except (TypeError, ValueError):
+            pause = 0.0
+        d = " ".join(str(b.get("instruct") or b.get("delivery") or "").replace("|", ",").split())
+        out.append({"text": t[:600], "instruct": d[:200], "pause": round(pause, 2)})
+    return out[:12] if len(out) > 1 else []
+
+
 async def create(user: auth.User, text: str, *, speaker: str | None = None,
                  language: str | None = None, instruct: str | None = None,
                  reference: bytes | None = None, reference_text: str | None = None,
                  match: str | None = None, temperature=None, seed=None,
-                 takes=1, meter: str | None = None, design: str | None = None) -> list[str]:
+                 takes=1, meter: str | None = None, design: str | None = None,
+                 beats: list | None = None) -> list[str]:
     """Queue one clip, or `takes` variations of it (different seeds) to choose from.
     `design` = a voice description: the clip is spoken in a NEW voice made from it
     (Qwen3-TTS VoiceDesign) -- a character's voice sample, cloned for all their lines."""
@@ -242,6 +269,13 @@ async def create(user: auth.User, text: str, *, speaker: str | None = None,
     if found is None:
         raise HTTPException(400, f"language must be one of {', '.join(LANGUAGES)}")
     language = _resolve_language(found, text, speaker)
+    beats = clean_beats(beats)
+    if beats:
+        # One clip performed in beats, each with its own direction. The text is the beats
+        # joined (for the transcript and the timeline); `instruct` lists the directions, which
+        # also sends a cloned voice to VoxCPM2 (uses_voxcpm).
+        text = " ".join(b["text"] for b in beats)
+        instruct = " | ".join(b["instruct"] or "-" for b in beats)[:MAX_INSTRUCT]
     instruct = (instruct or "").strip() or None
     if instruct and len(instruct) > MAX_INSTRUCT:
         raise HTTPException(400, f"instruct is over {MAX_INSTRUCT} characters")
@@ -267,10 +301,7 @@ async def create(user: auth.User, text: str, *, speaker: str | None = None,
     if reference is not None:
         if speaker:
             raise HTTPException(400, "give a speaker OR a reference clip to clone, not both")
-        if instruct:
-            raise HTTPException(400, "instruct only works with a preset speaker, not with a "
-                                     "cloned voice")
-        voice = "clone"
+        voice = "clone"          # a direction makes the clone run on VoxCPM2 (uses_voxcpm)
     else:
         speaker = speaker or {BURMESE: DEFAULT_BURMESE_SPEAKER,
                               HINDI: DEFAULT_HINDI_SPEAKER}.get(language, DEFAULT_SPEAKER)
@@ -321,6 +352,8 @@ async def create(user: auth.User, text: str, *, speaker: str | None = None,
             _ref_path(speech_id).write_bytes(ref_wav)
         params = {"match": match, "temperature": temperature, "seed": base_seed + i,
                   "take": i + 1, "takes": takes}
+        if beats:
+            params["beats"] = beats
         if language == SANSKRIT:
             params["meter"] = meter or "auto"
         db.run("INSERT INTO speech (id,user_id,text,voice,language,instruct,reference_text,"
@@ -475,9 +508,9 @@ async def _run_chant(row, p: dict) -> None:
 
 def _next_uses(url: str, speech_id: str) -> bool:
     """Is the next queued speech line for the same engine?"""
-    nxt = db.one("SELECT language, voice FROM speech WHERE status='queued' AND id!=? "
+    nxt = db.one("SELECT language, voice, instruct FROM speech WHERE status='queued' AND id!=? "
                  "ORDER BY created_at LIMIT 1", (speech_id,))
-    return bool(nxt) and engine_url(nxt["language"], nxt["voice"]) == url
+    return bool(nxt) and engine_url(nxt["language"], nxt["voice"], nxt["instruct"]) == url
 
 
 _kept = {"on": False}
@@ -503,7 +536,7 @@ async def run(row) -> None:
     voice, language, instruct = row["voice"], row["language"], row["instruct"]
     ref_text, p = row["reference_text"], params(row)
     ref_wav = _ref_path(speech_id).read_bytes() if voice == "clone" else None
-    url = cfg.TTS_URL if voice == "design" else engine_url(language, voice)
+    url = cfg.TTS_URL if voice == "design" else engine_url(language, voice, instruct)
     # VoxCPM2 can keep its model loaded when the next queued line goes to it too (one
     # load per batch instead of one per line); after the last it unloads as before.
     keep = url == cfg.TTS_MY_URL and _next_uses(url, speech_id)
@@ -525,13 +558,22 @@ async def run(row) -> None:
                         data[k] = str(p[k])
                 if ref_text:
                     data["reference_text"] = ref_text
+                if url == cfg.TTS_MY_URL and instruct:
+                    # Directed clone: VoxCPM2 makes two takes and keeps the liveliest.
+                    data["takes"] = str(p.get("best_of") or 2)
+                    if p.get("beats"):
+                        data["beats"] = json.dumps(p["beats"])
+                    else:
+                        data["instruct"] = instruct
                 resp = await client.post(
                     f"{url}/clone", data=data,
                     files={"reference_audio": ("reference.wav", ref_wav, "audio/wav")})
             else:
                 resp = await client.post(f"{url}/speak", json={
                     "text": text, "speaker": voice, "language": tag,
-                    "instruct": instruct, "temperature": p.get("temperature"),
+                    "instruct": None if p.get("beats") else instruct,
+                    **({"beats": p["beats"]} if p.get("beats") else {}),
+                    "temperature": p.get("temperature"),
                     "seed": p.get("seed"), **({"keep": True} if keep else {})})
         if resp.status_code == 503:
             raise gpuqueue.Busy()

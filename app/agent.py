@@ -969,7 +969,8 @@ audio, mix) is given to you in every turn; the person sees the same thing on scr
   lines are voiced automatically in each character's voice; shots where a character speaks on
   camera become lipsync, so their video is made from that voice.
 - To add the script's lines to shots that already exist, call add_lines once with all of them
-  (in story order). Use the story's own words exactly; write new lines only if the person asks.
+  (in story order). Use the story's own words exactly (split into beats with deliveries, as in
+  WRITING LINES below); write new lines only if the person asks.
   Do not ask permission to add lines the story already contains: the person asked for them.
 - VOICES ARE MADE FIRST, VIDEO FROM THE VOICE (the person's rule). A shot that speaks: voice the
   line with add_dialogue(shot_id, ref_id, text) in the character's voice; it then generates that
@@ -1139,7 +1140,9 @@ def _system_prompt(user_id: str, first_step: int, production: bool = False,
     rules = PLANNER_RULES.replace("{first_step}", str(first_step)) \
                          .replace("{max_fix}", str(cfg.AGENT_MAX_CORRECTIONS))
     if production:
-        rules += PRODUCTION_RULES
+        from app import speechcraft
+        rules += (PRODUCTION_RULES + "\n" + speechcraft.LINE_RULES + "\n" +
+                  speechcraft.VOICE_SAMPLE_RULES + "\n")
     # In a production only the person's general lessons and this story's own apply; the
     # general assistant sees them all, each story's marked as such.
     rows = lessons(user_id, project_id, everything=not production)
