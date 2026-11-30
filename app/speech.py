@@ -590,7 +590,13 @@ async def run(row) -> None:
                         f"{to}/clone", data=data,
                         files={"reference_audio": ("reference.wav", ref_wav, "audio/wav")})
                 try:
-                    resp = await post_clone(url)
+                    try:
+                        resp = await post_clone(url)
+                    except httpx.ConnectError:
+                        # Higgs leaves its process when idle to free the GPU and Docker brings it
+                        # straight back: a line arriving in that second waits and tries again.
+                        await asyncio.sleep(4)
+                        resp = await post_clone(url)
                     failed = resp.status_code >= 500 and resp.status_code != 503
                 except httpx.HTTPError as exc:
                     resp, failed = None, exc

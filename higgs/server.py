@@ -99,17 +99,27 @@ class Engine:
                     self.drop()
 
     def sweep(self):
-        """Kept loaded for a batch, then nobody came back (the studio restarted, say): give the
-        card back after a minute."""
+        """Give the card back completely when idle. Kept loaded for a batch and nobody came back:
+        unload after a minute. And once the GPU has been used at all, leave the process after
+        20 idle seconds: the CUDA context alone holds ~0.9 GB, which put free memory just under
+        the studio planner's 21.5 GB and held up an assistant turn (2026-11-30). Docker restarts
+        the service (restart: unless-stopped) without touching the GPU until the next clip --
+        the same pattern as the music service."""
         while True:
-            time.sleep(15)
-            if self.bundle is not None and time.time() - getattr(self, "last", 0) > 60 and \
-                    self.lock.acquire(blocking=False):
-                try:
+            time.sleep(5)
+            idle = time.time() - getattr(self, "last", time.time())
+            if not self.lock.acquire(blocking=False):
+                continue
+            try:
+                if self.bundle is not None and idle > 60:
                     log.info("idle with the model loaded; unloading")
                     self.drop()
-                finally:
-                    self.lock.release()
+                if self.bundle is None and torch.cuda.is_initialized() and idle > 20:
+                    log.info("idle; exiting to release the GPU context")
+                    logging.shutdown()
+                    os._exit(0)
+            finally:
+                self.lock.release()
 
 
 E = Engine()
