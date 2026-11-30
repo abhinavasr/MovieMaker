@@ -26,6 +26,15 @@
     <label class="el-q" for="idea" id="ask">What's the story?</label>
     <textarea id="idea" name="story" rows="3" maxlength="20000"></textarea>
     <div id="picks" class="el-picks"></div>
+    <div class="el-files" id="el-files" hidden>
+      <span class="el-q">Your videos, photos and song</span>
+      <label class="el-drop" id="el-drop" tabindex="0">
+        <input type="file" id="el-file" multiple hidden>
+        <span class="i">⤒</span><b>Add videos, photos or a song</b>
+        <span>Drop them here, click to choose, or paste (Ctrl+V / ⌘V). Videos up to 2 GB each. You can add more later in the editor.</span>
+      </label>
+      <div class="el-flist" id="el-flist"></div>
+    </div>
 
     <details class="el-more" id="more"><summary>More options</summary>
       <div class="el-more-body">
@@ -71,6 +80,7 @@
 </div>
 {% endblock %}
 {% block scripts %}
+<script src="/static/footage-upload.js?v={{ asset_v }}"></script>
 <script>
 document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click", async (e) => {
   e.preventDefault(); e.stopPropagation();
@@ -113,6 +123,8 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
     const a = f.querySelector(`input[name=aspect][value="${F.aspect}"]`); if (a) a.checked = true;
     document.getElementById("lang-row").hidden = !(F.more || []).includes("language");
     hint.textContent = HINTS[key] || "";
+    filesBox.hidden = key !== "footage";
+    paintFiles();
   }
   document.querySelectorAll(".el-fmt").forEach((b) => b.addEventListener("click", () => choose(b.dataset.fmt)));
   picksBox.addEventListener("click", (e) => {
@@ -132,6 +144,59 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
     row.querySelectorAll(".chip").forEach((x) => x.classList.toggle("on", x === c));
     answers[key] = isNaN(Number(c.dataset.v)) ? c.dataset.v : Number(c.dataset.v);
   });
+  // The person's own footage, chosen right here (2026-11-30: "how will user attach video and
+  // clips?"). Files go up after the production is made; the editor opens when they are in.
+  const filesBox = document.getElementById("el-files"), flist = document.getElementById("el-flist");
+  const fileIn = document.getElementById("el-file"), drop = document.getElementById("el-drop");
+  let picked = [], progress = null;
+  const mb = (b) => b >= 1024 ** 3 ? (b / 1024 ** 3).toFixed(2) + " GB" : Math.max(1, Math.round(b / 1024 ** 2)) + " MB";
+  const kindOf = (f) => /^video\//.test(f.type) || /\.(mov|mp4|m4v|mkv|webm|3gp)$/i.test(f.name) ? "🎬"
+    : /^audio\//.test(f.type) || /\.(mp3|m4a|wav|aac|flac|ogg)$/i.test(f.name) ? "♫" : "🖼";
+  fileIn.accept = window.FootageUpload.ACCEPT;
+  function addFiles(list) {
+    for (const f of list) {
+      if (f.size > window.FootageUpload.MAX) { hint.textContent = `${f.name} is over 2 GB; trim it or export it at 1080p first.`; continue; }
+      if (!picked.some((x) => x.name === f.name && x.size === f.size)) picked.push(f);
+    }
+    paintFiles();
+  }
+  function paintFiles() {
+    const total = picked.reduce((a, f) => a + f.size, 0);
+    flist.innerHTML = picked.map((f, i) => {
+      const p = progress && progress[i];
+      const pct = p ? Math.round(100 * p.sent / Math.max(1, p.size)) : null;
+      return `<div class="el-fitem${p && p.error ? " bad" : ""}"><span class="k">${kindOf(f)}</span><span class="n">${esc(f.name)}</span>
+        <span class="s">${p ? (p.error ? "⚠ " + esc(p.error) : p.done ? "✓ uploaded" : pct + "%") : mb(f.size)}</span>
+        ${progress ? `<div class="bar"><i style="width:${pct || 0}%"></i></div>` : `<button type="button" class="x" data-rm="${i}" aria-label="Remove ${esc(f.name)}">✕</button>`}</div>`;
+    }).join("") + (picked.length ? `<div class="el-ftot">${picked.length} file${picked.length === 1 ? "" : "s"} · ${mb(total)}</div>` : "");
+    drop.hidden = !!progress;
+    document.getElementById("go").textContent = fmt === "footage" && picked.length ? "Create and upload →" : "Create and open →";
+  }
+  fileIn.onchange = () => { addFiles([...fileIn.files]); fileIn.value = ""; };
+  ["dragenter", "dragover"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", (e) => addFiles([...e.dataTransfer.files]));
+  drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); fileIn.click(); } });
+  document.addEventListener("paste", (e) => {
+    if (fmt !== "footage" || progress) return;
+    const files = window.FootageUpload.pasted(e);
+    if (!files.length) return;                 // ordinary text goes where it was pasted
+    e.preventDefault(); addFiles(files); hint.textContent = `Pasted ${files.length} file${files.length === 1 ? "" : "s"}.`;
+  });
+  flist.addEventListener("click", (e) => { const b = e.target.closest("[data-rm]"); if (b) { picked.splice(+b.dataset.rm, 1); paintFiles(); } });
+  window.addEventListener("beforeunload", (e) => { if (progress && progress.some((p) => !p.done && !p.error)) { e.preventDefault(); e.returnValue = ""; } });
+  async function uploadThenOpen(pid) {
+    progress = picked.map((f) => ({sent: 0, size: f.size}));
+    hint.textContent = "Uploading your footage. Keep this page open; the editor opens when the files are in.";
+    paintFiles();
+    await window.FootageUpload.uploadAll(pid, picked, (i, st) => { progress[i] = st; paintFiles(); });
+    const failed = progress.filter((p) => p.error).length;
+    if (failed) {
+      hint.textContent = `${failed} file${failed === 1 ? "" : "s"} could not be uploaded (see above). Opening the editor; you can add ${failed === 1 ? "it" : "them"} again there.`;
+      await new Promise((r) => setTimeout(r, 3500));
+    }
+    location.href = `/edit/${pid}?view=footage`;
+  }
   const want = new URLSearchParams(location.search).get("format");
   choose(FORMATS.some((x) => x.key === want && x.live) ? want : "free");
   f.addEventListener("submit", async (e) => {
@@ -157,6 +222,7 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
       const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
       const j = await r.json();
       if (!r.ok) throw new Error(j.detail || j.error || `HTTP ${r.status}`);
+      if (fmt === "footage" && picked.length) { go.textContent = "Uploading…"; await uploadThenOpen(j.id); return; }
       location.href = next(j);
     } catch (err) { hint.textContent = err.message; go.disabled = false; }
   });

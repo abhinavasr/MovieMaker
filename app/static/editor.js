@@ -1529,7 +1529,7 @@
         <label class="fo-drop ${F.items.length ? "small" : ""}" id="fo-drop" tabindex="0">
           <input type="file" id="fo-file" multiple accept="video/*,image/*,audio/*,.mov,.mp4,.m4v,.heic,.heif,.mp3,.m4a,.wav" hidden>
           <span class="i">⤒</span><b>Add videos, photos or a song</b>
-          <span>Drop them here, or click to choose. Phone videos up to 2 GB each, up to ${F.limits.items} files.</span>
+          <span>Drop them here, click to choose, or paste (Ctrl+V / ⌘V). Phone videos up to 2 GB each, up to ${F.limits.items} files.</span>
           <small>Uploads carry on after a dropped connection; if you reload, pick the same files again and they continue where they stopped.</small>
         </label>
         <div class="fo-grid" id="fo-grid"></div>
@@ -1676,25 +1676,19 @@
     const key = Math.random().toString(36).slice(2);
     const u = FO.up[key] = {name: file.name, size: file.size, sent: 0};
     try {
-      const st = await api(`/api/editor/${PID}/media`, {name: file.name, size: file.size, mime: file.type || ""});
-      u.id = st.id; u.sent = st.received || 0;
-      let off = u.sent, tries = 0;
-      while (off < file.size && !u.cancel) {
-        try {
-          const r = await fetch(`/api/editor/${PID}/media/${st.id}/chunk?offset=${off}`, {method: "PUT", body: file.slice(off, off + st.chunk)});
-          if (r.status === 409) { const j = await r.json().catch(() => ({})); try { off = JSON.parse(j.detail).received; } catch (_) { throw new Error("out of step"); } continue; }
-          if (r.status === 401) { location.href = "/login"; return; }
-          if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.detail || r.statusText); }
-          off = (await r.json()).received; u.sent = off; tries = 0; foPaintCards();
-        } catch (e) {
-          if (++tries > 8) throw e;
-          await new Promise((res) => setTimeout(res, Math.min(20000, 1000 * 2 ** tries)));
-        }
-      }
-      if (!u.cancel) await api(`/api/editor/${PID}/media/${st.id}/done`, {});
+      await window.FootageUpload.upload(PID, file, {onStart: (id) => { u.id = id; },
+        onProgress: (sent) => { u.sent = sent; foPaintCards(); }, cancelled: () => u.cancel});
     } catch (e) { toast(`${file.name}: ${e.message}`); }
     finally { delete FO.up[key]; }
   }
+  // Ctrl+V / ⌘V on the Footage tab adds copied files or a screenshot (the chat keeps its own
+  // paste for attachments; text still goes into the box being typed in).
+  document.addEventListener("paste", (e) => {
+    if (view !== "footage" || e.target.closest?.("#pane-agent, .ws-box")) return;
+    const files = window.FootageUpload.pasted(e);
+    if (!files.length) return;
+    e.preventDefault(); toast(`Adding ${files.length} pasted file${files.length === 1 ? "" : "s"}`); foUpload(files);
+  });
   window.addEventListener("beforeunload", (e) => { if (Object.keys(FO.up).length || FO.queue.length) { e.preventDefault(); e.returnValue = ""; } });
 
   // The inspector for a shot made from the person's own footage or photo.
