@@ -1167,8 +1167,9 @@ unless the description clearly says otherwise; a man's is low or medium.
 One or two sentences, at most 50 words, covering: gender, age, pitch
 (low/medium/high), timbre (e.g. warm, husky, bright, breathy, resonant), pace, accent (only when
 the story's setting implies one, e.g. "a soft Indian English accent"), and their usual ATTITUDE
-and how lively they sound ("smug and playful, lots of pitch movement", "gentle but animated",
-"gruff, clipped, impatient"). Avoid "calm, steady, even" unless the character truly is flat:
+and how lively they sound ("smug and playful, animated delivery", "gentle but animated",
+"gruff, clipped, impatient"). Liveliness comes from the attitude and delivery words, never
+from a higher pitch: a man stays low or medium even when he is excitable. Avoid "calm, steady, even" unless the character truly is flat:
 every line they say copies the delivery of this voice's sample, so a flat voice makes every
 line flat. Describe the VOICE only: no looks, no clothes, no names.
 A baby or an animal that does not talk: describe the sound they would make.
@@ -1288,6 +1289,29 @@ def _sample_text(pid: str, r) -> str:
     return text[:420]
 
 
+_PITCH = re.compile(r"\b(?:very\s+)?(?:medium[- ]high|high|higher|medium[- ]low|low|lower|medium|"
+                    r"mid)(?:[- ]pitched|\s+pitch(?:ed)?)\b", re.I)
+
+
+def fix_pitch(brief: str) -> str:
+    """A man's voice is low or medium, a woman's medium or medium-high, whatever the brief
+    writer said (2026-11-30: a lively brief read "a man ... medium-high pitch ... lively pitch
+    movement" and three designs came out at 226-229 Hz; calm briefs gave men 81-136 Hz)."""
+    g = _gender_of(brief)
+    b = re.sub(r"[ ,]*\b(full of |with )?(lively |lots of |much )?pitch movement\b",
+               " and an animated delivery", brief or "", flags=re.I)
+    if re.search(r"\b(boy|girl|child|kid|kids|teen|teenage|baby|infant|toddler)\b", b, re.I):
+        return b                  # a child's voice is high, and should be
+    if g == "male":
+        b = _PITCH.sub("low-to-medium pitch", b)
+        if not _PITCH.search(b) and not re.search(r"\b(low|deep|bass|baritone)\b", b, re.I):
+            b = b.rstrip(". ") + "; a low-to-medium pitched male voice."
+    elif g == "female":
+        b = re.sub(r"\b(?:very\s+)?(?:low|lower|medium[- ]low)(?:[- ]pitched|\s+pitch(?:ed)?)\b",
+                   "medium pitch", b, flags=re.I)
+    return b
+
+
 def _gender_of(brief: str) -> str | None:
     b = (brief or "").lower()
     if re.search(r"\b(female|woman|women|girl|feminine|she|her|queen|lady|mother)\b", b):
@@ -1318,6 +1342,7 @@ async def design_voice(project, user: auth.User, ref_id: str, brief: str | None 
     if r["kind"] not in VOICE_KINDS:
         raise HTTPException(400, "only characters and voices have a voice")
     brief, sample = await voice_plan(project, r, " ".join((brief or "").split()) or None)
+    brief = fix_pitch(brief)
     sid = (await speech.create(user, sample or _sample_text(project["id"], r), design=brief,
                                language="English"))[0]
     db.run("UPDATE prod_refs SET voice_design=?, voice_job=?, voice_auto=1 WHERE id=?",
@@ -1348,10 +1373,11 @@ async def _run_voices() -> None:
         if wrong and tries < 3:
             # Off for its description (a "female" voice at 128 Hz): design again, more clearly.
             cue = (" Clearly feminine, a higher, lighter female voice." if wrong == "female" else
-                   " Clearly masculine, a lower, deeper male voice.")
+                   " Clearly masculine: a deep, low-pitched male voice, chest resonance.")
             owner = agent.load_user(row["user_id"])
             if owner is not None:
-                sid = (await speech.create(owner, row["text"], design=(r["voice_design"] + cue)[:700],
+                base = (_PITCH.sub("", r["voice_design"]) if wrong == "male" else r["voice_design"])
+                sid = (await speech.create(owner, row["text"], design=(fix_pitch(base) + cue)[:700],
                                            language=row["language"], seed=7919 * tries + 13))[0]
                 pr = speech.params(db.one("SELECT * FROM speech WHERE id=?", (sid,)))
                 pr["try"] = tries + 1

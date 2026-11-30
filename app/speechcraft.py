@@ -45,8 +45,9 @@ WRITING LINES THAT ARE SPOKEN ALOUD (a voice model performs them; flat writing =
 VOICE_SAMPLE_RULES = """\
 THE VOICE SAMPLE: every line of this character is cloned from ONE short sample, and the sample's
 delivery carries into every line -- a flat sample makes every line flat. So the description must
-give their usual ATTITUDE and how lively they are (e.g. "smug and playful, lots of pitch
-movement", "gentle but animated", "gruff, clipped, impatient"), not just "calm and clear", unless
-the character really is flat. The sample text (8-15 seconds, 2-4 sentences) is said IN
+give their usual ATTITUDE and how lively they are (e.g. "smug and playful, animated delivery",
+"gentle but animated", "gruff, clipped, impatient"), not just "calm and clear", unless the
+character really is flat. Liveliness is attitude and delivery, never a higher pitch: a man's
+voice stays low or medium. The sample text (8-15 seconds, 2-4 sentences) is said IN
 CHARACTER, in their own attitude: one sentence at their usual energy, one question, and one
 exclamation or a spoken laugh ("Ha!"). Plain words only, no stage directions."""
