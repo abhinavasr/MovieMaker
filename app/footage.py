@@ -43,7 +43,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from app import auth, db
+from app import auth, cutkinds, db, geo
 from app.config import cfg
 
 log = logging.getLogger("studio.footage")
@@ -273,12 +273,21 @@ def _prepare_video(row) -> dict:
            "-crf", "26", "-g", "15", "-movflags", "+faststart"]
     cmd += ["-c:a", "aac", "-b:a", "96k", "-ac", "2"] if info["audio"] else ["-an"]
     out = _run(cmd + [str(proxy)])
+    if out.returncode != 0 and info.get("hdr"):
+        # Tagged HDR without the colour details the tone-mapper needs (2026-12-01: six clips
+        # failed with "Invalid argument"): made without tone-mapping, and the export follows.
+        log.info("%s: HDR tone-mapping failed; using the picture as it is", row["name"])
+        info["hdr"] = False
+        info["hdr_skipped"] = True
+        cmd = [x.replace(_tone({"hdr": True}), "") if isinstance(x, str) else x for x in cmd]
+        out = _run(cmd + [str(proxy)])
     if out.returncode != 0:
         raise RuntimeError("could not make a preview copy: " +
                            out.stderr.decode(errors="replace")[-300:])
     thumb = d / f"{row['id']}_t.jpg"
     _run(["ffmpeg", "-y", "-v", "error", "-ss", f"{min(1.0, info['seconds'] / 3):.2f}", "-i",
           str(proxy), "-frames:v", "1", "-vf", "scale=360:-2", "-q:v", "4", str(thumb)], 60)
+    info.update(geo.read(row["path"], "video"))
     _set(row["id"], proxy=str(proxy), thumb=str(thumb) if thumb.exists() else None,
          info=json.dumps(info))
     return info
@@ -306,7 +315,7 @@ def _prepare_photo(row) -> dict:
     thumb = d / f"{row['id']}_t.jpg"
     t.save(thumb, "JPEG", quality=80)
     (d / f"{row['id']}_x.png").unlink(missing_ok=True)
-    info = {"width": im.width, "height": im.height, "seconds": 0}
+    info = {"width": im.width, "height": im.height, "seconds": 0, **geo.read(row["path"], "photo")}
     _set(row["id"], proxy=str(norm), thumb=str(thumb), info=json.dumps(info))
     return info
 
@@ -446,6 +455,62 @@ async def _analyse_music_file(path: str) -> dict:
     return r.json()
 
 
+# Whisper writes these over music, wind or silence; they are not speech.
+_NOT_SPEECH = re.compile(r"^(thank you( for watching)?|thanks for watching|you|bye|subtitles? by.*|"
+                         r"\W*|music|\[.*\]|\(.*\)|♪.*|so+|um+|uh+|hmm+|okay|ok)[.!?]*$", re.I)
+
+
+def _speech_marks(row) -> dict:
+    """Where people speak (Whisper on the CPU, in the speech service), sentence by sentence.
+    Only lines over real sound are kept: Whisper invents "Thank you." over music and wind."""
+    info = _jl(row["info"], {})
+    if not info.get("audio"):
+        return {"speech": [], "speech_done": True}
+    loud = _loudness(row["proxy"]) if row["proxy"] else []
+    # Talking needs sound at speaking level for a couple of seconds; a quiet or silent clip is
+    # not worth ~2x its length of CPU.
+    run = best = 0
+    for _, v in loud:
+        run = run + 1 if v > -38 else 0
+        best = max(best, run)
+    if loud and best < 8:                # 8 x 0.25 s
+        return {"speech": [], "speech_done": True, "speech_skipped": "quiet"}
+    secs = min(float(info.get("seconds") or 0), 1200.0)
+    out = _run(["ffmpeg", "-v", "error", "-i", row["proxy"] or row["path"], "-t", f"{secs:.2f}", "-vn",
+                "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], 600)
+    if out.returncode != 0 or len(out.stdout) < 32000:
+        return {"speech": [], "speech_done": True}
+    try:
+        r = httpx.post(f"{cfg.TTS_URL}/speech_marks", files={"audio": ("a.wav", out.stdout, "audio/wav")},
+                       timeout=httpx.Timeout(1800, connect=10))
+        r.raise_for_status()
+        j = r.json()
+    except Exception as exc:                                   # noqa: BLE001
+        log.info("speech marks for %s unavailable: %s", row["name"], exc)
+        return {"speech": [], "speech_done": True, "speech_failed": True}
+    segs = j.get("segments") or []
+    texts = [re.sub(r"\W+", "", str(x.get("text") or "")).lower() for x in segs]
+    keep = []
+    for i, sgm in enumerate(segs):
+        a, b, text = float(sgm["from"]), float(sgm["to"]), str(sgm.get("text") or "").strip()
+        if b - a < 0.4 or not text or _NOT_SPEECH.match(text):
+            continue
+        flat = re.sub(r"\s+", "", text)
+        if re.search(r"(.{2,16}?)\1{2,}", flat):
+            continue                     # a loop ("add the egg and mix" x8): Whisper over noise
+        if texts[i] and ((i > 0 and texts[i - 1] == texts[i]) or (i + 1 < len(texts) and texts[i + 1] == texts[i])):
+            continue                     # the same line again and again: not speech
+        cjk = len(re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af\u1000-\u109f]", text))
+        rate = (cjk / 3.0 + len(re.findall(r"[A-Za-z\u0900-\u097F]+", text))) / max(0.1, b - a)
+        if b - a > 2.5 and rate < 0.7:
+            continue                     # a few words stretched over seconds: noise, not speech
+        lv = [v for t, v in loud if a <= t < b]
+        if lv and sum(lv) / len(lv) < -42:
+            continue                     # whisper-quiet: background voices or nothing
+        keep.append({"from": round(a, 2), "to": round(min(b, secs), 2), "text": text[:300]})
+    return {"speech": keep, "speech_done": True, "language": j.get("language")}
+
+
 async def _prepare_one(mid: str) -> None:
     row = db.one("SELECT * FROM prod_media WHERE id=?", (mid,))
     if row is None:
@@ -458,7 +523,6 @@ async def _prepare_one(mid: str) -> None:
                 _set(mid, status="analysing", message="Finding the shots and checking sharpness")
                 await asyncio.to_thread(_analyse_video, db.one("SELECT * FROM prod_media WHERE id=?",
                                                                (mid,)))
-                _set(mid, status="watching", message="Waiting for its turn on the GPU to be watched")
             elif row["kind"] == "photo":
                 _set(mid, message="Preparing the photo")
                 await asyncio.to_thread(_prepare_photo, row)
@@ -470,11 +534,68 @@ async def _prepare_one(mid: str) -> None:
                 a = await _analyse_music_file(row["path"])
                 _set(mid, status="ready", analysis=json.dumps(a),
                      message=f"{a.get('bpm', 0):.0f} BPM · {len(a.get('sections') or [])} parts")
+        if row["kind"] == "video":
+            # Listening for speech happens beside the watching (worker loop): Whisper on the CPU
+            # takes ~1.9x the clip's length, too slow to hold every upload back (2026-12-01).
+            _set(mid, status="watching", message="Waiting for its turn on the GPU to be watched")
     except Exception as exc:                                   # noqa: BLE001
         log.warning("footage %s (%s) failed: %s", mid, row["name"], exc)
         _set(mid, status="failed", error=str(exc)[:400], message="Could not be used")
     finally:
         _busy.discard(mid)
+
+
+_listen_sem = asyncio.Semaphore(1)       # the speech service's Whisper runs one clip at a time
+
+
+async def _listen(mid: str) -> None:
+    try:
+        async with _listen_sem:
+            cur = db.one("SELECT * FROM prod_media WHERE id=?", (mid,))
+            if cur is None or cur["kind"] != "video" or not cur["proxy"]:
+                return
+            sp = await asyncio.to_thread(_speech_marks, cur)
+            row = db.one("SELECT analysis FROM prod_media WHERE id=?", (mid,))
+            if row is None:
+                return
+            an = _jl(row["analysis"], {})
+            an.update(sp)
+            _set(mid, analysis=json.dumps(an))
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("listening to %s failed: %s", mid, exc)
+        row = db.one("SELECT analysis FROM prod_media WHERE id=?", (mid,))
+        if row is not None:
+            an = _jl(row["analysis"], {})
+            an.update(speech=[], speech_done=True, speech_failed=True)
+            _set(mid, analysis=json.dumps(an))
+    finally:
+        _busy.discard("listen:" + mid)
+
+
+def _wants_speech(pid: str) -> bool:
+    """Listening costs ~2x a clip's length of CPU (and shares Whisper with voice cloning), so it
+    runs only for productions that will use talking: a kind that keeps it (travel, recipe,
+    product), chosen on the New production form or in a cut; a montage never listens."""
+    p = db.one("SELECT params_json FROM projects WHERE id=?", (pid,))
+    if p is None:
+        return False
+    params = json.loads(p["params_json"] or "{}")
+    kind = ((params.get("_cut") or {}).get("settings") or {}).get("kind") or \
+        (params.get("format_answers") or {}).get("cut_kind")
+    cut = params.get("_cut") or {}
+    if cut.get("status") in ("queued", "music", "watching", "planning") and (cut.get("settings") or {}).get("keep_talk"):
+        return True
+    return kind in ("travel", "recipe", "product")
+
+
+def speech_pending(pid: str) -> int:
+    """Videos still being listened to (a cut that keeps talking waits for them)."""
+    n = 0
+    for r in db.query("SELECT analysis, status FROM prod_media WHERE project_id=? AND kind='video' "
+                      "AND status NOT IN ('failed','uploading')", (pid,)):
+        if not _jl(r["analysis"], {}).get("speech_done"):
+            n += 1
+    return n
 
 
 # =========================================================================== watch (GPU)
@@ -500,7 +621,14 @@ For each moment give:
 - center 0-100: where the main subject (the people or thing that matters) is across the frame,
   left edge 0, right edge 100 -- the video may be cropped to a narrow vertical frame around it.
 - spread 0-100: how much of the frame's width the important people/things span together (one
-  face 20-30; two people at either side of a table 80-95; a landscape with no subject 100)."""
+  face 20-30; two people at either side of a table 80-95; a landscape with no subject 100).
+- roles: every one of these that clearly fits, else []: """ + ", ".join(cutkinds.ROLES) + """.
+  talking_to_camera = someone looks into the lens and speaks; product_closeup = one object fills
+  much of the frame; cooking_process = food in a pan/pot/oven changing (stirring, frying,
+  simmering); food_finished / plated_dish = the dish ready to eat; establishing_wide = a wide view
+  that shows where this is.
+- subject: the main object, dish or place in view in 1-4 words ("red sneaker", "butter chicken",
+  "temple gate"), or "" when it is people or nothing in particular."""
 
 PHOTO_RULES = """\
 You help a video editor choose the best of a person's own photos. Each picture is one photo,
@@ -510,8 +638,9 @@ For each photo: what (one line, under 18 words), who (people by look, or "nobody
 framed), interest 0-10 (worth showing in a highlight video), problems (blurry, dark,
 overexposed, obstructed, tilted, nothing_happens), center 0-100 (where the main subject is across
 the photo, left 0 to right 100), spread 0-100 (how much of the width the important people/things
-span together), and same_as: the label of an EARLIER photo in this set that is nearly the same
-picture (a burst, a retake), else ""."""
+span together), roles (every one that clearly fits, else []: """ + ", ".join(cutkinds.ROLES) + """),
+subject (the main object, dish or place in 1-4 words, or ""), and same_as: the label of an EARLIER
+photo in this set that is nearly the same picture (a burst, a retake), else ""."""
 
 _ITEM = {"type": "object", "properties": {
     "id": {"type": "string"}, "what": {"type": "string"}, "who": {"type": "string"},
@@ -519,9 +648,11 @@ _ITEM = {"type": "object", "properties": {
     "tags": {"type": "array", "items": {"type": "string"}},
     "quality": {"type": "integer"}, "interest": {"type": "integer"},
     "problems": {"type": "array", "items": {"type": "string"}},
-    "center": {"type": "integer"}, "spread": {"type": "integer"}},
+    "center": {"type": "integer"}, "spread": {"type": "integer"},
+    "roles": {"type": "array", "items": {"type": "string", "enum": cutkinds.ROLES}},
+    "subject": {"type": "string"}},
     "required": ["id", "what", "who", "shot", "tags", "quality", "interest", "problems", "center",
-                 "spread"]}
+                 "spread", "roles", "subject"]}
 MOMENT_SCHEMA = {"type": "object", "properties": {"moments": {"type": "array", "items": {
     **_ITEM, "properties": {**_ITEM["properties"],
                             "best": {"type": "string", "enum": ["A", "B", "C", "D"]},
@@ -610,6 +741,21 @@ def _clip_int(v, lo=0, hi=10) -> int:
         return 5
 
 
+def _merge_analysis(mid: str, **kw) -> None:
+    """Write some keys of a file's analysis over the CURRENT record: the watching (GPU) and the
+    listening (Whisper) run side by side and must not overwrite each other's results."""
+    row = db.one("SELECT analysis FROM prod_media WHERE id=?", (mid,))
+    if row is None:
+        return
+    an = _jl(row["analysis"], {})
+    an.update(kw)
+    _set(mid, analysis=json.dumps(an))
+
+
+def _roles(v) -> list[str]:
+    return [r for r in dict.fromkeys(str(x).strip().lower() for x in (v or [])) if r in cutkinds.ROLES][:6]
+
+
 def _brief_line(pid: str) -> str:
     cut = _cut_state(pid)
     brief = (cut.get("settings") or {}).get("brief") or ""
@@ -658,16 +804,16 @@ async def _watch_video(turn, row) -> None:
                      quality=_clip_int(x.get("quality")), interest=_clip_int(x.get("interest")),
                      center=_clip_int(x.get("center", 50), 0, 100),
                      spread=_clip_int(x.get("spread", 50), 0, 100),
+                     roles=_roles(x.get("roles")), subject=str(x.get("subject") or "")[:40],
                      best_from=round(max(m["from"], ft[bi] - 0.4), 2),
                      best_to=round(min(m["to"], ft[ui] + 0.6), 2),
                      problems=sorted(set(m.get("problems") or []) |
                                      {str(p) for p in (x.get("problems") or [])[:5]}))
-        _set(row["id"], analysis=json.dumps({**an, "moments": moments}))
+        _merge_analysis(row["id"], moments=moments)
         await _step_aside(turn)
-    an["watched"] = True
     good = [m for m in moments if m.get("quality", 0) >= 5 and m.get("interest", 0) >= 5]
-    _set(row["id"], status="ready", analysis=json.dumps({**an, "moments": moments}),
-         message=f"{len(moments)} moments · {len(good)} strong")
+    _merge_analysis(row["id"], moments=moments, watched=True)
+    _set(row["id"], status="ready", message=f"{len(moments)} moments · {len(good)} strong")
 
 
 async def _watch_photos(turn, rows: list) -> None:
@@ -691,6 +837,7 @@ async def _watch_photos(turn, rows: list) -> None:
                  "problems": [str(p) for p in (x.get("problems") or [])[:5]],
                  "center": _clip_int(x.get("center", 50), 0, 100),
                  "spread": _clip_int(x.get("spread", 50), 0, 100),
+                 "roles": _roles(x.get("roles")), "subject": str(x.get("subject") or "")[:40],
                  "same_as": same if same.isdigit() and same != str(r["idx"]) else ""}
             _set(r["id"], status="ready", analysis=json.dumps(a),
                  message=f"quality {a['quality']}/10 · interest {a['interest']}/10")
@@ -743,48 +890,141 @@ def _score(x: dict) -> float:
     return 0.55 * x.get("interest", 5) + 0.45 * q
 
 
+def _when(info: dict, offset: float = 0.0) -> tuple[float | None, str | None]:
+    """(sortable epoch seconds, local ISO time) of a point `offset` s into a file."""
+    from datetime import datetime, timedelta
+    t_utc, t_loc = info.get("taken_utc"), info.get("taken")
+    try:
+        base = datetime.fromisoformat(t_utc or t_loc) if (t_utc or t_loc) else None
+    except ValueError:
+        base = None
+    if base is None:
+        return None, None
+    ep = (base - datetime(1970, 1, 1)).total_seconds() + offset
+    loc = None
+    if t_loc:
+        try:
+            loc = (datetime.fromisoformat(t_loc) + timedelta(seconds=offset)).isoformat(timespec="seconds")
+        except ValueError:
+            loc = None
+    return ep, loc
+
+
+def _talk_pieces(speech: list[dict], seconds: float) -> list[dict]:
+    """Spoken lines joined into pieces a shot can hold whole: lines less than 0.9 s apart, up to
+    ~12 s. A piece always starts and ends between sentences."""
+    out, cur = [], None
+    for sg in speech or []:
+        if cur and sg["from"] - cur["to"] < 0.9 and sg["to"] - cur["from"] <= 12.0:
+            cur["to"] = sg["to"]
+            cur["lines"].append(sg)
+        else:
+            if cur:
+                out.append(cur)
+            cur = {"from": sg["from"], "to": sg["to"], "lines": [sg]}
+    if cur:
+        out.append(cur)
+    res = []
+    for p in out:
+        a, b = max(0.0, p["from"] - 0.15), min(seconds or p["to"] + 0.3, p["to"] + 0.3)
+        if b - a >= 1.2:
+            res.append({"from": round(a, 2), "to": round(b, 2),
+                        "says": " ".join(x["text"] for x in p["lines"]),
+                        "lines": [{"from": round(x["from"] - a, 2), "to": round(x["to"] - a, 2),
+                                   "text": x["text"]} for x in p["lines"]]})
+    return res
+
+
 def catalogue(pid: str) -> list[dict]:
-    """Every usable piece of footage as one item: a video moment or a photo."""
+    """Every usable piece of footage as one item: a video moment, a photo, or a piece of talk
+    (V<n>.t<k>: someone speaking, cut between sentences)."""
     out = []
     for r in db.query("SELECT * FROM prod_media WHERE project_id=? AND kind IN ('video','photo') "
                       "AND status='ready' ORDER BY idx", (pid,)):
         if r["use"] == "never":
             continue
         info, an = _jl(r["info"], {}), _jl(r["analysis"], {})
+        place = geo.label(info.get("place"))
+        common = {"media": r["id"], "name": r["name"], "idx": r["idx"],
+                  "portrait": info.get("height", 1) >= info.get("width", 1),
+                  "w": info.get("width"), "h": info.get("height"), "place": place or None}
         if r["kind"] == "photo":
-            out.append({"id": f"P{r['idx']}", "media": r["id"], "kind": "photo", "name": r["name"],
-                        "seconds": None, "portrait": info.get("height", 1) >= info.get("width", 1),
-                        "must": r["use"] == "must", **{k: an.get(k) for k in (
-                            "what", "who", "shot", "tags", "problems", "same_as", "center", "spread")},
-                        "w": info.get("width"), "h": info.get("height"),
-                        "quality": an.get("quality", 6), "interest": an.get("interest", 5)})
+            ep, loc = _when(info)
+            out.append({"id": f"P{r['idx']}", "kind": "photo", "seconds": None,
+                        "must": r["use"] == "must", **common, **{k: an.get(k) for k in (
+                            "what", "who", "shot", "tags", "problems", "same_as", "center", "spread",
+                            "subject")}, "roles": an.get("roles"),
+                        "quality": an.get("quality", 6), "interest": an.get("interest", 5),
+                        "t": ep, "taken": loc, "day": loc[:10] if loc else None})
             continue
-        for m in an.get("moments") or []:
+        moments = [m for m in an.get("moments") or []]
+        speech = an.get("speech") or []
+        # How far each moment's take runs on unbroken (for sped-up cooking shots).
+        take_to: dict[int, float] = {}
+        end = None
+        for m in reversed(moments):
+            if end is None:
+                end = m["to"]            # the last moment of a take (seen from the right)
+            take_to[m["k"]] = end
+            if m.get("take") != "same":
+                end = None               # this moment starts its take; the one before is another
+        for m in moments:
             if m.get("use") == "never":
                 continue
-            out.append({"id": f"V{r['idx']}.{m['k']}", "media": r["id"], "kind": "video",
-                        "name": r["name"], "from": m["from"], "to": m["to"],
+            ep, loc = _when(info, m["from"])
+            talking = sum(max(0.0, min(m["to"], sg["to"]) - max(m["from"], sg["from"])) for sg in speech)
+            out.append({"id": f"V{r['idx']}.{m['k']}", "kind": "video", **common,
+                        "from": m["from"], "to": m["to"], "take_to": take_to.get(m["k"], m["to"]),
                         "best_from": m.get("best_from", m["from"]), "best_to": m.get("best_to", m["to"]),
                         "seconds": round(m["to"] - m["from"], 2), "motion": m.get("motion", 0),
-                        "loud": m.get("loud"), "portrait": info.get("height", 1) >= info.get("width", 1),
+                        "loud": m.get("loud"), "loud_speech": talking > 0.5,
                         "must": r["use"] == "must" or m.get("use") == "must",
                         "what": m.get("what"), "who": m.get("who"), "shot": m.get("shot"),
                         "tags": m.get("tags") or [], "problems": m.get("problems") or [],
+                        "roles": m.get("roles"), "subject": m.get("subject"),
                         "center": m.get("center"), "spread": m.get("spread"),
-                        "w": info.get("width"), "h": info.get("height"),
                         "quality": m.get("quality", m.get("cpu_quality", 5)),
-                        "interest": m.get("interest", 5)})
+                        "interest": m.get("interest", 5),
+                        "t": ep, "taken": loc, "day": loc[:10] if loc else None})
+        for k, p in enumerate(_talk_pieces(speech, float(info.get("seconds") or 0))):
+            # What is on screen while they talk: the moment overlapping the piece most.
+            ov = max(moments, key=lambda m: min(m["to"], p["to"]) - max(m["from"], p["from"]), default=None)
+            if ov is not None and ov.get("use") == "never":
+                continue
+            ov = ov or {}
+            ep, loc = _when(info, p["from"])
+            out.append({"id": f"V{r['idx']}.t{k + 1}", "kind": "video", **common, "talk": True,
+                        "says": p["says"], "lines": p["lines"], "from": p["from"], "to": p["to"],
+                        "take_to": p["to"], "best_from": p["from"], "best_to": p["to"],
+                        "seconds": round(p["to"] - p["from"], 2), "motion": ov.get("motion", 0),
+                        "loud": ov.get("loud"), "loud_speech": True, "must": False,
+                        "what": ov.get("what"), "who": ov.get("who"), "shot": ov.get("shot"),
+                        "tags": ov.get("tags") or [], "problems": ov.get("problems") or [],
+                        "roles": ov.get("roles"), "subject": ov.get("subject"),
+                        "center": ov.get("center"), "spread": ov.get("spread"),
+                        "quality": ov.get("quality", ov.get("cpu_quality", 5)),
+                        "interest": max(5, ov.get("interest", 5)), "moment": ov.get("k"),
+                        "t": ep, "taken": loc, "day": loc[:10] if loc else None})
     for x in out:
         x["score"] = round(_score(x), 2)
+    # "filmed #": the order things were filmed in, for planners that must keep it.
+    for n, x in enumerate(sorted(out, key=cutkinds.order_key)):
+        x["order"] = n + 1
     return out
+
+
+def montage_items(items: list[dict]) -> list[dict]:
+    """The music montage works on moments and photos; talk pieces are for the other kinds."""
+    return [x for x in items if not x.get("talk")]
 
 
 def recommend(pid: str) -> dict:
     """What the studio suggests for the cut, from the footage itself -- shown next to each
     choice so the person can pick with a reason, and given to the assistant."""
-    items = catalogue(pid)
+    every = catalogue(pid)
+    items = montage_items(every)
     strong = [x for x in items if x["score"] >= 6]
-    media = db.query("SELECT kind, info, status FROM prod_media WHERE project_id=?", (pid,))
+    media = db.query("SELECT kind, info, status, analysis FROM prod_media WHERE project_id=?", (pid,))
     vids = [_jl(m["info"], {}) for m in media if m["kind"] == "video" and m["status"] == "ready"]
     portrait = sum(1 for v in vids if v.get("height", 0) >= v.get("width", 0))
     photos = sum(1 for m in media if m["kind"] == "photo")
@@ -795,11 +1035,26 @@ def recommend(pid: str) -> dict:
                f"(about {usable_s:.0f} s of good footage)")
     action = sum(1 for x in strong if x.get("motion", 0) > 3 or x.get("shot") == "wide")
     pace = "energetic" if strong and action / len(strong) > 0.6 else "upbeat" if len(strong) > 8 else "calm"
+    # When and where: for the kind suggestion and the travel title.
+    infos = [_jl(m["info"], {}) for m in media if m["kind"] in ("video", "photo")]
+    # Places in the order they were visited (by capture time), for the travel title.
+    visit = sorted([i for i in infos if i.get("place")], key=lambda i: i.get("taken_utc") or i.get("taken") or "~")
+    places = list(dict.fromkeys(geo.label(i.get("place")) for i in visit))
+    days = sorted({str(i["taken"])[:10] for i in infos if i.get("taken")})
+    talk = [x for x in every if x.get("talk")]
+    kind, kind_why = cutkinds.suggest_kind(items, len(places), len(days))
+    when = cutkinds.month_year(every)
+    names = places[:3]
+    where = (", ".join(names[:-1]) + " & " + names[-1]) if len(names) > 1 else (names[0] if names else "")
+    title = (where + (f", {when}" if when else "")) if where else (when or "")
     return {"length": length, "length_why": why_len, "aspect": shape,
             "aspect_why": (f"{portrait} of {len(vids)} videos are vertical" if vids else
                            "photos only: vertical suits phones"),
             "pace": pace, "strong": len(strong), "items": len(items), "photos": photos,
-            "seconds_good": round(usable_s)}
+            "seconds_good": round(usable_s), "kind": kind, "kind_why": kind_why,
+            "places": places[:12], "days": len(days), "timed": sum(1 for i in infos if i.get("taken")),
+            "talk": len(talk), "talk_s": round(sum(x["seconds"] for x in talk)), "trip_title": title,
+            "theme": cutkinds.auto_theme(kind, "", pace)}
 
 
 # =========================================================================== the cut
@@ -826,19 +1081,52 @@ def start_cut(project, user: auth.User, settings: dict) -> dict:
     if cur.get("status") in ("queued", "music", "watching", "planning", "applying"):
         raise HTTPException(409, "a cut is already being made; stop it first or wait")
     s = {"brief": str(settings.get("brief") or "").strip()[:1500]}
+    kind = settings.get("kind") if settings.get("kind") in cutkinds.KINDS else "montage"
+    s["kind"] = kind
+    s["answers"] = cutkinds.clean_answers(kind, settings.get("answers"))
+    theme = str(settings.get("theme") or "auto")
+    s["theme_choice"] = theme if theme in cutkinds.THEMES else "auto"
     length = settings.get("length", "auto")
-    s["length"] = length if length in ("song", "auto") else max(5, min(600, int(float(length))))
+    try:
+        s["length"] = length if length in ("song", "auto") else max(5, min(600, int(float(length))))
+    except (TypeError, ValueError):
+        s["length"] = "auto"
     s["pace"] = settings.get("pace") if settings.get("pace") in (*PACES, "auto") else "auto"
+    if kind == "product":
+        # "Where will it run?" sets the shape and the length (the research's platform norms).
+        shape, secs = cutkinds.WHERE.get(s["answers"].get("where") or "social", ("9:16", 20))
+        settings = {**settings, "aspect": settings.get("aspect") or shape}
+        if s["length"] in ("auto", "song"):
+            s["length"] = secs
+    elif kind in ("recipe", "travel") and s["length"] in ("auto", "song"):
+        s["length"] = cutkinds.KINDS[kind]["length"]
+    if kind == "travel" and not s["answers"].get("title"):
+        s["answers"]["title"] = recommend(pid).get("trip_title") or ""
+    if kind == "recipe" and s["answers"].get("style") == "talk" or kind == "travel" and s["answers"].get("talk"):
+        s["keep_talk"] = True
+    elif kind == "product":
+        # Product ads are music and captions first (the research); a spoken line is used only
+        # when asked for, so a product cut never waits for the listening.
+        s["keep_talk"] = bool(settings.get("keep_talk", False))
+    else:
+        s["keep_talk"] = False
+    s["subtitles"] = bool(settings.get("subtitles", True))
     music = settings.get("music") if isinstance(settings.get("music"), dict) else {}
-    kind = music.get("kind") if music.get("kind") in ("song", "write", "none", "keep") else "write"
-    s["music"] = {"kind": kind, "media": music.get("media") or None,
+    mkind = music.get("kind") if music.get("kind") in ("song", "write", "none", "keep", "last") else "write"
+    if mkind == "last":
+        prev = _cut_state(pid).get("music_clip")
+        if not prev or not db.one("SELECT 1 FROM prod_clips WHERE id=? AND status='ready'", (prev,)):
+            raise HTTPException(400, "there is no song from an earlier cut to keep; write one or choose a song")
+    s["music"] = {"kind": mkind, "media": music.get("media") or None,
                   "mood": str(music.get("mood") or "").strip()[:300]}
-    if kind == "song":
+    if mkind == "song":
         m = db.one("SELECT * FROM prod_media WHERE id=? AND project_id=? AND kind='music'",
                    (s["music"]["media"], pid))
         if m is None:
             raise HTTPException(400, "choose which of your songs to cut to, or upload one")
-    s["keep_sound"] = bool(settings.get("keep_sound", kind == "none"))
+    s["keep_sound"] = bool(settings.get("keep_sound", mkind == "none"))
+    s["theme"] = (s["theme_choice"] if s["theme_choice"] != "auto" else
+                  cutkinds.auto_theme(kind, s["brief"], s["pace"] if s["pace"] != "auto" else None))
     s["seed"] = int(settings.get("seed") or random.randint(1, 10 ** 6))
     if settings.get("aspect"):
         from app import editor
@@ -849,7 +1137,7 @@ def start_cut(project, user: auth.User, settings: dict) -> dict:
     if s["brief"]:
         db.run("UPDATE projects SET story=? WHERE id=? AND (story IS NULL OR story='')", (s["brief"], pid))
     return _save_cut(pid, status="queued", stage="Waiting to start", settings=s, user=user.id,
-                     error=None, started=db.now(), log=[])
+                     error=None, started=db.now(), log=[], music_clip_new=None)
 
 
 def stop_cut(pid: str) -> None:
@@ -881,9 +1169,11 @@ async def _music_for_cut(pid: str, cut: dict) -> tuple[str | None, dict | None, 
         if m["status"] == "failed":
             raise RuntimeError(f"the song could not be read: {m['error']}")
         return m["path"], _jl(m["analysis"], {}), None
-    # Write one: ACE-Step, instrumental, long enough for the cut, then find its beats.
+    # Write one: ACE-Step, instrumental, long enough for the cut, then find its beats. The last
+    # cut's song is kept only when the person chose that ("last"; 2026-12-01 "not always, give
+    # option"); "write" writes a new one.
     from app import editor
-    clip_id = cut.get("music_clip")
+    clip_id = cut.get("music_clip") if kind == "last" else cut.get("music_clip_new")
     if not clip_id or not db.one("SELECT 1 FROM prod_clips WHERE id=?", (clip_id,)):
         project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
         from app import agent
@@ -891,16 +1181,27 @@ async def _music_for_cut(pid: str, cut: dict) -> tuple[str | None, dict | None, 
         if user is None:
             raise RuntimeError("the account that started this cut is no longer active")
         length = s["length"] if isinstance(s["length"], (int, float)) else recommend(pid)["length"]
-        mood = s["music"]["mood"] or _mood_from(s)
+        th = cutkinds.theme_of(s)
+        if s.get("kind", "montage") != "montage":
+            length = length * 1.25 + 8      # talking and title cards can make the film longer
+        mood = s["music"]["mood"] or (th["music"] if s.get("theme_choice", "auto") != "auto" or
+                                      s.get("kind", "montage") != "montage" else _mood_from(s))
+        pace = s["pace"] if s["pace"] != "auto" else (th.get("pace") or "")
         bpm = {"calm": "around 85 BPM", "upbeat": "around 110 BPM", "energetic": "around 128 BPM"}.get(
-            s["pace"], "")
+            pace, "")
         style = f"{mood}, instrumental, clear steady beat, {bpm}, for a video montage, builds then " \
                 f"resolves with a clean ending".replace(", ,", ",")
         clip_id = await editor.add_music(project, user, style, start_s=0.0,
                                          duration=min(240, length + 6), track="music",
                                          instrumental=True)
-        _save_cut(pid, music_clip=clip_id)
+        # music_clip_new: this cut's own song (a restart of the cut finds it again);
+        # music_clip becomes it once the cut is applied.
+        _save_cut(pid, music_clip_new=clip_id)
     while True:
+        # The clip picks up the finished song only when something refreshes it -- the editor
+        # page did, so a cut made with the page closed (assistant, MCP) waited forever
+        # (found 2026-12-01). The cut refreshes it itself.
+        editor.refresh_clips(pid)
         c = db.one("SELECT * FROM prod_clips WHERE id=?", (clip_id,))
         if c is None:
             raise RuntimeError("the music was removed while being written")
@@ -1215,7 +1516,7 @@ def _lay_out(plan: list[list[str]], slots: list[dict], items: list[dict], beats:
     return shots
 
 
-def framing(item: dict, W: int, H: int) -> dict:
+def framing(item: dict, W: int, H: int, kind: str | None = None) -> dict:
     """How a picture fills the film's shape: cropped around its subject, or shown whole over a
     blurred copy of itself when the subjects would not fit (2026-11-30: centre-cropping a
     landscape two-shot to 9:16 left only the empty table between the two hosts)."""
@@ -1230,6 +1531,13 @@ def framing(item: dict, W: int, H: int) -> dict:
         # One person spans ~45% of a landscape frame and crops well around the face; two
         # people at either side (~90%) do not fit a 9:16 crop (keeps 32%) and are shown whole.
         fit = spread is not None and spread / 100 > keep * 1.6
+        if fit and kind in ("recipe", "travel") and spread <= 85:
+            return {"x": c, "fit": True, "z": 1.35}
+        if fit and kind == "product" and spread <= 85:
+            # A product held in two hands spans the frame, but the product is what sells: shown
+            # whole it was a small object in a big blur (2026-12-01 test cut); zoomed 1.55x it
+            # fills the frame and loses only the edges of the hands.
+            return {"x": c, "fit": True, "z": 1.55}
         return {"x": c, "fit": bool(fit)}
     return {"x": 50, "fit": (1 / keep) < 0.6}   # a tall picture in a wide film: show it whole
 
@@ -1237,9 +1545,14 @@ def framing(item: dict, W: int, H: int) -> dict:
 def _vf_frame(fr: dict, W: int, H: int) -> str:
     """The filter that puts a picture into W x H by a framing() decision."""
     if fr.get("fit"):
+        z = max(1.0, min(2.5, float(fr.get("z") or 1.0)))
+        fg = f"[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg]"
+        if z > 1.0:
+            x = max(0, min(100, int(fr.get("x", 50)))) / 100
+            fg = (f"[b]scale=trunc({W}*{z:.3f}/2)*2:trunc({H}*{z:.3f}/2)*2:force_original_aspect_ratio=decrease,"
+                  f"crop='min(iw,{W})':'min(ih,{H})':x='max(0,min(iw-ow,iw*{x:.2f}-ow/2))':y='(ih-oh)/2'[fg]")
         return (f"split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
-                f"boxblur=24:2,eq=brightness=-0.06[bg];[b]scale={W}:{H}:"
-                f"force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
+                f"boxblur=24:2,eq=brightness=-0.06[bg];{fg};[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1")
     x = max(0, min(100, int(fr.get("x", 50)))) / 100
     return (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
             f"crop={W}:{H}:x='max(0,min(iw-ow,iw*{x:.2f}-ow/2))':y='(ih-oh)/2',setsar=1")
@@ -1262,12 +1575,21 @@ def _part_names(parts: list[dict]) -> list[str]:
     return names
 
 
+def _moment_thumb(media_row, it: dict) -> str | None:
+    if it["kind"] != "video":
+        return media_row["thumb"]
+    k = it.get("moment") if it.get("talk") else int(str(it["id"]).split(".")[1])
+    mo = next((x for x in _jl(media_row["analysis"], {}).get("moments") or [] if x["k"] == k), {})
+    return mo.get("thumb") or media_row["thumb"]
+
+
 def _apply(pid: str, cut: dict, laid: list[dict], parts: list[dict], music: tuple, L: float,
            title: str, music_off: float = 0.0) -> None:
     """Replace the production's scenes and shots with the cut; the song goes on the music lane."""
     from app import editor
     path, analysis, clip_id = music
     s = cut["settings"]
+    th = cutkinds.theme_of(s)
     old_assets = [r["asset_id"] for r in db.query("SELECT asset_id FROM shots WHERE project_id=?", (pid,))
                   if r["asset_id"]]
     for r in db.query("SELECT clip_path FROM shots WHERE project_id=?", (pid,)):
@@ -1278,63 +1600,194 @@ def _apply(pid: str, cut: dict, laid: list[dict], parts: list[dict], music: tupl
     for a in old_assets:
         # The picture files belong to the footage (its thumbnails); only the rows go.
         db.run("DELETE FROM assets WHERE id=? AND orig_name LIKE 'footage-%'", (a,))
-    names = _part_names(parts)
+    names = [p.get("name") for p in parts] if all(p.get("name") for p in parts) else _part_names(parts)
     scene_ids = []
     for i, p in enumerate(parts):
+        summary = p.get("summary") or f"Song part {i + 1}, energy {p['energy']:.2f}"
         scene_ids.append(editor._new_scene(pid, f"{names[i]} · {fmt_t(p['start'])}–{fmt_t(p['end'])}",
-                                           f"Song part {i + 1}, energy {p['energy']:.2f}", i))
+                                           summary, i))
     media = {r["id"]: r for r in db.query("SELECT * FROM prod_media WHERE project_id=?", (pid,))}
     now = db.now()
+    W, H = export_size(db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,))))
+    fade_in, fade_out = th.get("fade", (0.0, 0.6))
     for n, sh in enumerate(laid):
         it = sh["item"]
         m = media[it["media"]]
-        # The shot's picture: the moment's thumbnail (video) or the photo itself.
-        pic = None
-        if it["kind"] == "video":
-            k = int(it["id"].split(".")[1])
-            mo = next((x for x in _jl(m["analysis"], {}).get("moments") or [] if x["k"] == k), {})
-            pic = mo.get("thumb")
-        else:
-            pic = m["thumb"]
+        pic = _moment_thumb(m, it)
         asset_id = None
         if pic and Path(pic).exists():
             asset_id = db.new_id("ast")
             db.run("INSERT INTO assets (id, project_id, kind, idx, path, orig_name, mime, created_at) "
                    "VALUES (?,?,?,?,?,?,?,?)", (asset_id, pid, "image", 1000 + n, pic,
                                                 f"footage-{it['id']}.jpg", "image/jpeg", now))
+        talk = bool(sh.get("talk") or it.get("talk"))
         opts = {"media": m["id"], "item": it["id"], "in": sh["in"], "out": sh["out"],
-                "sound": bool(s.get("keep_sound")) and it["kind"] == "video",
+                "sound": (bool(s.get("keep_sound")) or talk) and it["kind"] == "video",
                 "why": it.get("what") or "", "score": it["score"]}
+        if talk:
+            opts["talk"] = True
+            if s.get("subtitles", True) and it.get("lines"):
+                # Subtitles in the SHOT's time (the piece may start a little later in the shot).
+                off = sh["in"] - it["from"]
+                opts["subs"] = [{"from": round(x["from"] - off, 2), "to": round(x["to"] - off, 2),
+                                 "text": x["text"]} for x in it["lines"]
+                                if x["to"] - off > 0.2 and x["from"] - off < sh["seconds"] - 0.2]
+        if sh.get("speed", 1.0) > 1.01:
+            opts["speed"] = sh["speed"]
+            opts["sound"] = False
+        if sh.get("caption"):
+            opts["caption"] = sh["caption"]
+        if sh.get("dim"):
+            opts["dim"] = sh["dim"]
+        if sh.get("stamp"):
+            opts["stamp"] = sh["stamp"]
+        if sh.get("tin") and sh["tin"] != "cut":
+            opts["tin"] = sh["tin"]
+        if sh.get("tout") and sh["tout"] != "cut":
+            opts["tout"] = sh["tout"]
+        if n == 0 and fade_in:
+            opts["fade_in"] = fade_in
+        if n == len(laid) - 1:
+            fo = max(fade_out, 1.2 if sh.get("seg") in ("outro", "finish") else 0.0)
+            if fo:
+                opts["fade_out"] = fo
         if it["kind"] == "photo":
             opts["move"] = sh.get("move", "in")
-        W, H = export_size(db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,))))
-        opts["frame"] = {**framing(it, W, H), "for": f"{W}x{H}"}
-        title_ = (it.get("what") or m["name"])[:70]
+        opts["frame"] = {**framing(it, W, H, s.get("kind")), "for": f"{W}x{H}"}
+        title_ = ((sh.get("caption") or {}).get("text") or it.get("what") or m["name"]).split("\n")[0][:70]
         db.run("INSERT INTO shots (id, project_id, idx, title, prompt, seconds, asset_id, status, "
                "scene_id, make, opts) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-               (db.new_id("sht"), pid, n, title_, it.get("what") or "", sh["seconds"], asset_id,
-                "pending", scene_ids[sh["part"]], "footage" if it["kind"] == "video" else "photo",
+               (db.new_id("sht"), pid, n, title_, it.get("says") or it.get("what") or "", sh["seconds"],
+                asset_id, "pending", scene_ids[sh["part"]], "footage" if it["kind"] == "video" else "photo",
                 json.dumps(opts)))
     editor._renumber(pid)
-    # The music: one clip on the music lane for the length of the film, fading out.
+    # The music: on the music lane for the length of the film, fading out; a film longer than
+    # the song (a 5-minute vlog on a 4-minute song) gets the song again, faded in over its end.
     for c in db.query("SELECT id FROM prod_clips WHERE project_id=? AND track='music' AND "
                       "name LIKE '♫ %'", (pid,)):
-        db.run("DELETE FROM prod_clips WHERE id=?", (c["id"],))
+        if c["id"] != clip_id:
+            db.run("DELETE FROM prod_clips WHERE id=?", (c["id"],))
     if path:
+        src_len = float((analysis or {}).get("seconds") or L)
+        first = min(L, src_len)
         if clip_id:
+            name = ("♫ " + (s["music"]["mood"] or "Music for the cut"))[:120]
             db.run("UPDATE prod_clips SET name=?, start_s=0, trim_s=?, duration_s=?, fade_out=1.5, "
-                   "gain_db=0 WHERE id=?", (("♫ " + (s["music"]["mood"] or "Music for the cut"))[:120],
-                                            round(music_off, 3), round(L, 3), clip_id))
+                   "gain_db=0 WHERE id=?", (name, round(music_off, 3), round(first, 3), clip_id))
         else:
-            name = "♫ " + (media.get(s["music"]["media"], {"name": "Your song"})["name"])
-            cid = editor._insert_clip(pid, "music", name=name[:120], source_kind="upload", path=path,
-                                      start_s=0.0, duration_s=round(L, 3),
-                                      source_s=float((analysis or {}).get("seconds") or L))
+            name = ("♫ " + (media.get(s["music"]["media"], {"name": "Your song"})["name"]))[:120]
+            cid = editor._insert_clip(pid, "music", name=name, source_kind="upload", path=path,
+                                      start_s=0.0, duration_s=round(first, 3),
+                                      source_s=float((analysis or {}).get("seconds") or L) + music_off)
             db.run("UPDATE prod_clips SET fade_out=1.5, trim_s=? WHERE id=?", (round(music_off, 3), cid))
+        at = first
+        while L - at > 1.0 and src_len > 8:
+            start = max(0.0, at - 2.0)
+            dur = min(src_len, L - start)
+            cid = editor._insert_clip(pid, "music", name=(name + " (again)")[:120], source_kind="upload",
+                                      path=path, start_s=round(start, 3), duration_s=round(dur, 3),
+                                      source_s=src_len + music_off)
+            db.run("UPDATE prod_clips SET fade_in=2.0, fade_out=1.5, trim_s=? WHERE id=?",
+                   (round(music_off, 3), cid))
+            at = start + dur
     if title:
         db.run("UPDATE projects SET title=? WHERE id=? AND title IN ('Untitled production', '')",
                (title, pid))
     editor._touch(pid)
+
+
+def _montage_look(laid: list[dict], parts: list[dict], th: dict, title: str, items: list[dict]) -> None:
+    """A theme on a music montage: transitions where the song changes part (a zoom punch on a
+    loud part for Energetic), the title over the opening shot for the story-telling looks, and a
+    camcorder date stamp for Nostalgic. The moments chosen are not touched."""
+    for k, sh in enumerate(laid):
+        new_part = k > 0 and laid[k - 1]["part"] != sh["part"]
+        tin = th.get("part_tin", "cut") if new_part else th.get("tin", "cut")
+        if new_part and th.get("drop") and parts[sh["part"]]["energy"] > 0.66:
+            tin = th["drop"]
+        sh["tin"] = tin
+    for k, sh in enumerate(laid[:-1]):
+        sh["tout"] = laid[k + 1]["tin"] if laid[k + 1]["tin"] in ("dip", "flash_soft") else "cut"
+    if title and laid and th["key"] in ("cinematic", "dreamy", "nostalgic", "adventure"):
+        laid[0]["caption"] = {"text": title, "style": "title"}
+    if th.get("datestamp"):
+        from datetime import datetime
+        for sh in laid:
+            t = sh["item"].get("taken")
+            if t:
+                try:
+                    sh["stamp"] = datetime.fromisoformat(t).strftime("%b %d %Y").upper()
+                except ValueError:
+                    pass
+
+
+async def _run_structured(pid: str, cut: dict, items: list[dict], music: tuple) -> None:
+    """A product video, recipe or travel vlog: slots in a fixed order (cutkinds.plan_spec), the
+    thinking model fills them, code repairs and times them, cuts land on the beat."""
+    from app import agent
+    s = cut["settings"]
+    kind, ans = s["kind"], s.get("answers") or {}
+    th = cutkinds.theme_of(s)
+    L = float(s["length"]) if isinstance(s["length"], (int, float)) else float(cutkinds.KINDS[kind]["length"])
+    path, analysis, clip_id = music
+    analysis, music_off = _skip_intro(analysis, L)
+    beats = list((analysis or {}).get("beats") or [])
+    keep_talk = bool(s.get("keep_talk")) and any(x.get("talk") for x in items)
+    if not s.get("keep_talk"):
+        items = [x for x in items if not x.get("talk")]
+    spec = cutkinds.plan_spec(kind, ans, L, items, keep_talk)
+    groups = cutkinds.travel_groups(items) if kind == "travel" else None
+    system, user = cutkinds.prompt_for(kind, ans, s.get("brief") or "", spec, items, groups, keep_talk)
+    schema = cutkinds.schema_for(kind, spec, groups)
+    out, note = {}, ""
+    _save_cut(pid, status="planning", stage="Planning the cut")
+    agent.use_planner_of(cut["user"])
+    turn = agent.GpuTurn(None, say=lambda t: _save_cut(pid, stage=f"Planning: {t}"), urgent=False)
+    try:
+        await turn.acquire()
+        _save_cut(pid, stage="Planning the cut")
+        out = await _see(turn, [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                         schema, num_predict=3500)
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("%s planner failed for %s (%s); choosing by roles and scores", kind, pid, exc)
+        note = "The planning model was unavailable, so the shots were chosen by what is in them and their scores."
+    finally:
+        await turn.release()
+    if _stopped(pid):
+        return
+    shots, fixes = cutkinds.shots_from_answer(kind, ans, out or {}, spec, items, groups, keep_talk, th)
+    if not shots:
+        raise RuntimeError("no shots could be chosen from this footage")
+    laid = cutkinds.lay(kind, shots, spec, items, beats, th, speedups=(kind == "recipe"))
+    # Scenes: one per part of the video (Hook, Feature 1, Step 2, Day 1 · Kyoto ...).
+    parts: list[dict] = []
+    for sh in laid:
+        if not parts or parts[-1]["name"] != sh["part"]:
+            parts.append({"name": sh["part"], "start": sh["start"], "end": sh["start"] + sh["seconds"],
+                          "energy": 0.5, "summary": sh["seg"]})
+        parts[-1]["end"] = sh["start"] + sh["seconds"]
+        sh["part"] = len(parts) - 1
+    film = laid[-1]["start"] + laid[-1]["seconds"]
+    title = str(out.get("title") or "")[:80] if out else ""
+    title = {"product": ans.get("name"), "recipe": ans.get("dish"), "travel": ans.get("title")}.get(kind) or title
+    _save_cut(pid, status="applying", stage="Putting the shots in the editor")
+    _apply(pid, cut, laid, parts, (path, analysis, clip_id), film, title, music_off)
+    used = len({sh["item"]["media"] for sh in laid})
+    talk_n = sum(1 for sh in laid if sh.get("talk"))
+    sped = sum(1 for sh in laid if sh.get("speed", 1) > 1.01)
+    summary = (f"{cutkinds.KINDS[kind]['name']}: {len(laid)} shots from {used} of your files, {film:.0f} s"
+               + (f", {talk_n} with your talking" if talk_n else "")
+               + (f", {sped} sped up" if sped else "")
+               + (f", cut on the beat of {analysis.get('bpm', 0):.0f} BPM music" if analysis else ""))
+    note = (note or str((out or {}).get("note") or "")[:500]).strip()
+    if fixes:
+        log.info("%s cut for %s: repaired %s", kind, pid, "; ".join(fixes))
+    if clip_id:
+        _save_cut(pid, music_clip=clip_id)
+    _save_cut(pid, status="done", stage="Done", summary=summary, note=note, film_s=round(film, 2),
+              beats=[round(b, 3) for b in beats if b < film][:2000], parts=[{k: p[k] for k in ("name", "start", "end", "energy")} for p in parts],
+              title=title, fixes=fixes)
+    log.info("cut for %s: %s", pid, summary)
 
 
 async def _run_cut(pid: str) -> None:
@@ -1357,17 +1810,37 @@ async def _run_cut(pid: str) -> None:
             await asyncio.sleep(3)
             if _stopped(pid):
                 return
+        if (cut.get("settings") or {}).get("keep_talk"):
+            # Talk is cut whole and kept with its own sound, so the listening must be finished.
+            while True:
+                n = speech_pending(pid)
+                if not n:
+                    break
+                _save_cut(pid, status="watching", stage=f"Listening for talking in your clips: {n} to go "
+                                                        "(about twice each clip's length)")
+                await asyncio.sleep(3)
+                if _stopped(pid):
+                    return
         items = catalogue(pid)
         if not items:
             raise RuntimeError("none of the footage could be used: every file failed or is left out")
         cut = _cut_state(pid)
         s = cut["settings"]
+        if s.get("kind", "montage") != "montage":
+            await _run_structured(pid, cut, items, music)
+            return
+        items = montage_items(items)
+        if not items:
+            raise RuntimeError("none of the footage could be used: every file failed or is left out")
         rec = recommend(pid)
+        th = cutkinds.theme_of(s)
         length = s["length"] if s["length"] != "auto" else rec["length"]
         analysis, music_off = _skip_intro(analysis, length)
         L, parts = _window(analysis, length, rec["seconds_good"])
         beats = _grid(analysis, L)
-        pace = s["pace"] if s["pace"] != "auto" else ("auto" if analysis else rec["pace"])
+        pace = s["pace"] if s["pace"] != "auto" else (
+            th["pace"] if s.get("theme_choice", "auto") != "auto" and th.get("pace") else
+            "auto" if analysis else rec["pace"])
         slots = _slots(parts, beats, pace, L, L)
         counts = [sum(1 for x in slots if x["part"] == i) for i in range(len(parts))]
         # Never ask for more shots than there is distinct footage (BCut: repeats).
@@ -1395,11 +1868,14 @@ async def _run_cut(pid: str) -> None:
         if not laid:
             raise RuntimeError("no shots could be laid out")
         film = laid[-1]["start"] + laid[-1]["seconds"]
+        _montage_look(laid, parts, th, title, items)
         _save_cut(pid, status="applying", stage="Putting the shots in the editor")
         _apply(pid, cut, laid, parts, music, film, title, music_off)
         used = len({sh["item"]["media"] for sh in laid})
         summary = (f"{len(laid)} shots from {used} of your files, {film:.0f} s"
                    + (f", cut on the beat of {analysis.get('bpm', 0):.0f} BPM music" if analysis else ""))
+        if music[2]:
+            _save_cut(pid, music_clip=music[2])
         _save_cut(pid, status="done", stage="Done", summary=summary, note=note, film_s=round(film, 2),
                   beats=[round(b, 3) for b in beats][:2000], parts=parts, title=title)
         log.info("cut for %s: %s", pid, summary)
@@ -1425,6 +1901,43 @@ def has_footage(pid: str) -> bool:
                        (pid,)))
 
 
+FONTS_DIR = Path(__file__).parent / "fonts"
+
+
+def _look_vf(pid: str, shot, o: dict, secs: float, W: int, H: int) -> tuple[str, Path | None]:
+    """The theme's grade, the shot's transitions and its text, as one filter tail (at W x H)."""
+    th = cutkinds.theme_of(_cut_state(pid).get("settings") or {})
+    f = []
+    if th.get("grade"):
+        f.append(th["grade"])
+    if o.get("dim"):
+        f.append(f"eq=brightness=-{min(0.5, float(o['dim'])) * 0.35:.3f}:saturation=0.85")
+    mv = cutkinds.motion_in_vf(o.get("tin"), W, H)
+    if mv:
+        f.append(mv)
+    tr = cutkinds.transition_vf(o.get("tin"), o.get("tout"), secs, float(o.get("fade_in") or 0),
+                                float(o.get("fade_out") or 0))
+    if tr:
+        f.append(tr)
+    ass_path = None
+    cap = o.get("caption") if (o.get("caption") or {}).get("text") else None
+    subs = o.get("subs") if o.get("subs_on", True) else None
+    stamp = o.get("stamp")
+    script = cutkinds.ass_for_shot(cap, subs, secs, W, H, th)
+    if stamp:
+        extra = cutkinds.ass_for_shot({"text": stamp, "style": "date"}, None, secs, W, H, th)
+        if script is None:
+            script = extra
+        else:
+            script += extra.split("[Events]", 1)[1].split("\n", 2)[2]
+    if script:
+        ass_path = cfg.outputs_dir / pid / f"footage_{shot['id']}.ass"
+        ass_path.parent.mkdir(parents=True, exist_ok=True)
+        ass_path.write_text(script, encoding="utf8")
+        f.append(f"ass=filename='{ass_path}':fontsdir='{FONTS_DIR}'")
+    return ",".join(f), ass_path
+
+
 def _conform(pid: str, shot, W: int, H: int) -> Path:
     o = _jl(shot["opts"], {})
     m = db.one("SELECT * FROM prod_media WHERE id=?", (o.get("media"),))
@@ -1438,9 +1951,11 @@ def _conform(pid: str, shot, W: int, H: int) -> Path:
     if fr.get("for") != f"{W}x{H}" and not fr.get("mine"):
         # Made for another shape (or before framing existed): decide again for this one.
         it = next((x for x in catalogue(pid) if x["id"] == o.get("item")), None)
-        fr = {**framing(it or {}, W, H), "for": f"{W}x{H}"}
+        fr = {**framing(it or {}, W, H, (_cut_state(pid).get("settings") or {}).get("kind")), "for": f"{W}x{H}"}
         o["frame"] = fr
         db.run("UPDATE shots SET opts=? WHERE id=?", (json.dumps(o), shot["id"]))
+    look, ass_path = _look_vf(pid, shot, o, secs, W, H)
+    look = ("," + look) if look else ""
     if shot["make"] == "photo":
         frames = max(2, int(round(secs * 24)))
         move = o.get("move") or "in"
@@ -1448,19 +1963,25 @@ def _conform(pid: str, shot, W: int, H: int) -> Path:
         x = {"left": f"(iw-iw/zoom)*(1-on/{frames})", "right": f"(iw-iw/zoom)*on/{frames}"}.get(
             move, "(iw-iw/zoom)/2")
         vf = (f"{_vf_frame(fr, W * 2, H * 2)},"
-              f"zoompan=z='{z}':x='{x}':y='(ih-ih/zoom)/2':d={frames}:s={W}x{H}:fps=24,setsar=1,"
-              "format=yuv420p")
+              f"zoompan=z='{z}':x='{x}':y='(ih-ih/zoom)/2':d={frames}:s={W}x{H}:fps=24,setsar=1"
+              f"{look},format=yuv420p")
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", m["proxy"] or m["path"], "-f", "lavfi", "-t",
-               f"{secs:.3f}", "-i", "anullsrc=r=48000:cl=stereo", "-vf", vf, "-frames:v", str(frames),
-               "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-shortest"]
+               f"{secs:.3f}", "-i", "anullsrc=r=48000:cl=stereo", "-filter_complex", f"[0:v]{vf}[v]",
+               "-frames:v", str(frames), "-map", "[v]", "-map", "1:a", "-c:a", "aac", "-shortest"]
     else:
         info = _jl(m["info"], {})
         start = max(0.0, float(o.get("in") or 0))
-        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{secs:.3f}", "-i", m["path"]]
-        if not info.get("audio"):
+        speed = max(1.0, min(8.0, float(o.get("speed") or 1.0)))
+        src = secs * speed
+        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{src:.3f}", "-i", m["path"]]
+        # Sped-up shots are silent: sped-up sound is chipmunk noise (and never speech).
+        silent = not info.get("audio") or speed > 1.01
+        if silent:
             cmd += ["-f", "lavfi", "-t", f"{secs:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-        cmd += ["-vf", f"{_tone(info)}{_vf_frame(fr, W, H)},fps=24,format=yuv420p", "-map", "0:v",
-                "-map", "0:a" if info.get("audio") else "1:a", "-c:a", "aac", "-ar", "48000", "-ac", "2"]
+        sp = f"setpts=(PTS-STARTPTS)/{speed:.4f}," if speed > 1.01 else ""
+        vf = f"{_tone(info)}{sp}{_vf_frame(fr, W, H)},fps=24{look},format=yuv420p"
+        cmd += ["-filter_complex", f"[0:v]{vf}[v]", "-map", "[v]",
+                "-map", "1:a" if silent else "0:a", "-c:a", "aac", "-ar", "48000", "-ac", "2"]
     cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart",
             "-t", f"{secs:.3f}", str(tmp)]
     r = _run(cmd, 900)
@@ -1518,6 +2039,12 @@ def set_source(project, shot_id: str, b: dict) -> None:
             before = editor.timings(pid)
         o.update(media=it["media"], item=it["id"], why=it.get("what") or "", score=it["score"])
         o.pop("frame", None)
+        o.pop("speed", None)
+        if it.get("talk"):
+            o.update(talk=True, sound=True)
+        else:
+            o.pop("talk", None)
+            o.pop("subs", None)
         if it["kind"] == "video":
             d = min(secs, it["to"] - it["from"])
             c = (it["best_from"] + it["best_to"]) / 2
@@ -1530,11 +2057,7 @@ def set_source(project, shot_id: str, b: dict) -> None:
             make = "photo"
         db.run("UPDATE shots SET make=?, title=? WHERE id=?", (make, (it.get("what") or "")[:70], shot_id))
         m = db.one("SELECT thumb, analysis FROM prod_media WHERE id=?", (it["media"],))
-        pic = m["thumb"]
-        if it["kind"] == "video":
-            k = int(it["id"].split(".")[1])
-            pic = next((x.get("thumb") for x in _jl(m["analysis"], {}).get("moments") or []
-                        if x["k"] == k), pic)
+        pic = _moment_thumb(m, it)
         if pic and s["asset_id"]:
             db.run("UPDATE assets SET path=? WHERE id=? AND orig_name LIKE 'footage-%'", (pic, s["asset_id"]))
     m = db.one("SELECT info, kind FROM prod_media WHERE id=?", (o.get("media"),))
@@ -1546,7 +2069,8 @@ def set_source(project, shot_id: str, b: dict) -> None:
             z = min(z, full)
         if z - a < 0.3:
             raise HTTPException(400, "a shot needs at least 0.3 s of footage")
-        o["in"], o["out"], secs = round(a, 3), round(z, 3), round(z - a, 3)
+        sp = float(o.get("speed") or 1.0)     # a sped-up shot shows more footage than it lasts
+        o["in"], o["out"], secs = round(a, 3), round(z, 3), round((z - a) / sp, 3)
     if "seconds" in b and s["make"] == "photo":
         secs = max(0.5, min(20.0, float(b["seconds"])))
     if isinstance(b.get("frame"), dict):
@@ -1557,10 +2081,85 @@ def set_source(project, shot_id: str, b: dict) -> None:
         o["move"] = b["move"]
     if "sound" in b:
         o["sound"] = bool(b["sound"])
+    if "caption" in b:
+        # The words on screen are the person's to change; style stays unless they pick one.
+        c = b["caption"] if isinstance(b["caption"], dict) else {"text": b["caption"]}
+        text = str(c.get("text") or "").strip()[:200]
+        if text:
+            style = c.get("style") or (o.get("caption") or {}).get("style") or "caption"
+            o["caption"] = {"text": text, "style": style if style in (
+                "title", "caption", "step", "label", "place", "cta") else "caption"}
+        else:
+            o.pop("caption", None)
+    if "subs_on" in b:
+        o["subs_on"] = bool(b["subs_on"])
+    if "speed" in b and s["make"] == "footage":
+        sp = max(1.0, min(8.0, float(b["speed"] or 1)))
+        if sp > 1.01:
+            o["speed"], o["sound"] = round(sp, 2), False
+        else:
+            o.pop("speed", None)
+        o["out"] = round(float(o.get("in") or 0) + secs * sp, 3)
     db.run("UPDATE shots SET opts=?, seconds=?, status='pending' WHERE id=?",
            (json.dumps(o), secs, shot_id))
     editor._follow_shots(pid, before)
     editor._touch(pid)
+
+
+def set_look(project, theme: str) -> dict:
+    """Change the look of a finished cut -- colour, fonts, transitions, opening/ending -- without
+    planning it again (the research: Apple and Magisto let people swap the look on the finished
+    video). The shots are rendered again on the CPU; the moments and the music stay."""
+    from app import editor
+    pid = project["id"]
+    if theme not in cutkinds.THEMES:
+        raise HTTPException(400, "unknown look; one of " + ", ".join(cutkinds.THEME_ORDER))
+    cut = _cut_state(pid)
+    if not cut.get("settings"):
+        raise HTTPException(400, "make the cut first")
+    if cut.get("status") in ("queued", "music", "watching", "planning", "applying"):
+        raise HTTPException(409, "a cut is being made; change the look when it is done")
+    st = {**cut["settings"], "theme": theme, "theme_choice": theme}
+    _save_cut(pid, settings=st)
+    th = cutkinds.theme_of(st)
+    shots = [r for r in editor.ordered_shots(pid) if r["make"] in FOOTAGE_MAKES]
+    fade_in, fade_out = th.get("fade", (0.0, 0.6))
+    for k, r in enumerate(shots):
+        o = _jl(r["opts"], {})
+        new_part = k > 0 and shots[k - 1]["scene_id"] != r["scene_id"]
+        tin = th.get("part_tin", "cut") if new_part else th.get("tin", "cut")
+        if o.get("talk") and tin in ("zoom", "whip"):
+            tin = "cut"
+        o.pop("tin", None)
+        o.pop("tout", None)
+        if tin != "cut":
+            o["tin"] = tin
+        o["_tin"] = tin
+        o.pop("fade_in", None)
+        if k == 0 and fade_in:
+            o["fade_in"] = fade_in
+        if k == len(shots) - 1:
+            o["fade_out"] = max(fade_out, 1.2 if o.get("fade_out", 0) >= 1.2 else 0.0) or None
+            if not o["fade_out"]:
+                o.pop("fade_out")
+        if th.get("datestamp"):
+            it = next((x for x in catalogue(pid) if x["id"] == o.get("item")), None)
+            if it and it.get("taken"):
+                from datetime import datetime
+                o["stamp"] = datetime.fromisoformat(it["taken"]).strftime("%b %d %Y").upper()
+        else:
+            o.pop("stamp", None)
+        r_opts = o
+        shots[k] = {**dict(r), "opts": json.dumps(r_opts)}
+    for k, r in enumerate(shots):
+        o = _jl(r["opts"], {})
+        nxt = _jl(shots[k + 1]["opts"], {}).get("_tin") if k + 1 < len(shots) else None
+        if nxt in ("dip", "flash_soft"):
+            o["tout"] = nxt
+        o.pop("_tin", None)
+        db.run("UPDATE shots SET opts=?, status='pending' WHERE id=?", (json.dumps(o), r["id"]))
+    editor._touch(pid)
+    return {"theme": theme, "name": th["name"], "shots": len(shots)}
 
 
 def alternatives(pid: str, shot_id: str, n: int = 8) -> list[dict]:
@@ -1577,6 +2176,140 @@ def alternatives(pid: str, shot_id: str, n: int = 8) -> list[dict]:
              "thumb": f"/api/editor/{pid}/media/{x['media']}/moment/{x['id']}.jpg"} for x in out[:n]]
 
 
+# =========================================================================== reuse (2026-12-01)
+# "you should enable users to reuse the audio/music/shots generated/stored from previous
+# sessions ... this will also reduce the generation time" -- then "not always, give option":
+# nothing is reused unless the person picks it. Footage from another production comes in
+# already prepared, watched and listened to (its analysis is copied); a studio song or an
+# uploaded song comes in as one of this production's songs; a clip the studio rendered in
+# another production comes in as a new video and is watched like an upload.
+
+def _link(src: str | None, dst: Path) -> str | None:
+    """A hard link (same disk, no copy, survives the other production being deleted); a copy
+    when linking is not possible."""
+    if not src or not Path(src).exists():
+        return None
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        if dst.exists():
+            dst.unlink()
+        import os
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+    return str(dst)
+
+
+def library(pid: str, user: auth.User) -> dict:
+    """What this person made or uploaded before that this production could reuse."""
+    here = {r["path"] for r in db.query("SELECT path FROM prod_media WHERE project_id=?", (pid,))}
+    footage, songs, clips = [], [], []
+    for p in db.query("SELECT id, title, updated_at FROM projects WHERE user_id=? AND id!=? "
+                      "ORDER BY updated_at DESC LIMIT 60", (user.id, pid)):
+        rows = db.query("SELECT * FROM prod_media WHERE project_id=? AND status='ready' ORDER BY idx",
+                        (p["id"],))
+        items = []
+        for r in rows:
+            info, an = _jl(r["info"], {}), _jl(r["analysis"], {})
+            entry = {"id": r["id"], "kind": r["kind"], "name": r["name"], "seconds": info.get("seconds"),
+                     "thumb": f"/api/editor/{p['id']}/media/{r['id']}/thumb.jpg" if r["thumb"] else None,
+                     "what": (an.get("what") or (next((m.get("what") for m in an.get("moments") or []
+                                                       if m.get("what")), "")) or "")[:90],
+                     "place": geo.label(info.get("place")) or None, "taken": info.get("taken")}
+            if r["kind"] == "music":
+                songs.append({**entry, "from": p["title"], "bpm": an.get("bpm"), "source": "uploaded"})
+            else:
+                items.append(entry)
+        if items:
+            footage.append({"project_id": p["id"], "title": p["title"], "items": items})
+        for sh in db.query("SELECT id, title, seconds, clip_path, make FROM shots WHERE project_id=? AND "
+                           "status='done' AND clip_path IS NOT NULL AND make NOT IN ('footage','photo') "
+                           "ORDER BY idx", (p["id"],)):
+            if sh["clip_path"] and Path(sh["clip_path"]).exists():
+                clips.append({"id": sh["id"], "title": sh["title"] or "Shot", "seconds": sh["seconds"],
+                              "from": p["title"], "project_id": p["id"],
+                              "preview": f"/api/editor/{p['id']}/shots/{sh['id']}/clip"})
+    for m in db.query("SELECT id, title, duration_s, path, created_at, params FROM music WHERE user_id=? AND "
+                      "status='succeeded' ORDER BY created_at DESC LIMIT 60", (user.id,)):
+        if m["path"] and Path(m["path"]).exists() and m["path"] not in here:
+            songs.append({"id": m["id"], "kind": "music", "name": m["title"] or "Studio song",
+                          "seconds": m["duration_s"], "from": "made in the studio", "source": "studio",
+                          "taken": None})
+    return {"footage": footage, "songs": songs[:80], "clips": clips[:120]}
+
+
+def import_items(project, user: auth.User, ids: list) -> dict:
+    """Bring the chosen earlier items into this production. Returns the new media ids."""
+    pid = project["id"]
+    ids = [str(x) for x in (ids or [])][:MAX_ITEMS]
+    n = db.one("SELECT COUNT(*) AS n FROM prod_media WHERE project_id=?", (pid,))["n"]
+    if n + len(ids) > MAX_ITEMS:
+        raise HTTPException(400, f"a production holds up to {MAX_ITEMS} files; remove some first")
+    added, ready, again = [], 0, 0
+    now = db.now()
+    for x in ids:
+        idx = (db.one("SELECT MAX(idx) AS m FROM prod_media WHERE project_id=?", (pid,))["m"] or 0) + 1
+        mid = db.new_id("med")
+        d = _dir(pid)
+        if x.startswith("med_"):
+            r = db.one("SELECT m.* FROM prod_media m JOIN projects p ON p.id=m.project_id WHERE m.id=? AND "
+                       "p.user_id=? AND m.status='ready'", (x, user.id))
+            if r is None:
+                continue
+            ext = Path(r["path"]).suffix or ".mp4"
+            path = _link(r["path"], d / f"{mid}{ext}")
+            if path is None:
+                continue
+            proxy = _link(r["proxy"], d / f"{mid}_p{Path(r['proxy']).suffix}") if r["proxy"] else None
+            thumb = _link(r["thumb"], d / f"{mid}_t.jpg") if r["thumb"] else None
+            an = _jl(r["analysis"], {})
+            for m in an.get("moments") or []:
+                if m.get("thumb"):
+                    m["thumb"] = _link(m["thumb"], d / f"{mid}_m{m['k']}.jpg")
+                m.pop("use", None)
+            db.run("INSERT INTO prod_media (id, project_id, user_id, idx, kind, name, mime, size, received, "
+                   "path, proxy, thumb, status, message, info, analysis, use, created_at, updated_at) "
+                   "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (mid, pid, user.id, idx, r["kind"], r["name"], r["mime"], r["size"], r["size"], path,
+                    proxy, thumb, "ready", "From your library · " + (r["message"] or "ready"), r["info"],
+                    json.dumps(an), "auto", now, now))
+            ready += 1
+        elif x.startswith("mus_"):
+            m = db.one("SELECT * FROM music WHERE id=? AND user_id=? AND status='succeeded'", (x, user.id))
+            if m is None or not m["path"]:
+                continue
+            ext = Path(m["path"]).suffix or ".mp3"
+            path = _link(m["path"], d / f"{mid}{ext}")
+            if path is None:
+                continue
+            name = ((m["title"] or "Studio song")[:150] + ext)
+            db.run("INSERT INTO prod_media (id, project_id, user_id, idx, kind, name, mime, size, received, "
+                   "path, status, message, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (mid, pid, user.id, idx, "music", name, "audio/mpeg", Path(path).stat().st_size,
+                    Path(path).stat().st_size, path, "preparing", "From your library", now, now))
+            again += 1          # the beats are found again (about a second)
+        elif x.startswith("sht_"):
+            sh = db.one("SELECT s.* FROM shots s JOIN projects p ON p.id=s.project_id WHERE s.id=? AND "
+                        "p.user_id=?", (x, user.id))
+            if sh is None or not sh["clip_path"]:
+                continue
+            path = _link(sh["clip_path"], d / f"{mid}.mp4")
+            if path is None:
+                continue
+            db.run("INSERT INTO prod_media (id, project_id, user_id, idx, kind, name, mime, size, received, "
+                   "path, status, message, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (mid, pid, user.id, idx, "video", ((sh["title"] or "Studio clip")[:150] + ".mp4"),
+                    "video/mp4", Path(path).stat().st_size, Path(path).stat().st_size, path, "preparing",
+                    "From your library", now, now))
+            again += 1
+        else:
+            continue
+        added.append(mid)
+    from app import editor
+    editor._touch(pid)
+    return {"added": added, "ready": ready, "to_prepare": again}
+
+
 # =========================================================================== worker
 
 async def worker() -> None:
@@ -1589,6 +2322,12 @@ async def worker() -> None:
                 if r["id"] not in _busy:
                     _busy.add(r["id"])
                     _spawn(_prepare_one(r["id"]))
+            for r in db.query("SELECT id, project_id, analysis FROM prod_media WHERE kind='video' AND "
+                              "status IN ('watching','ready') AND proxy IS NOT NULL"):
+                if "listen:" + r["id"] not in _busy and not _jl(r["analysis"], {}).get("speech_done") \
+                        and _wants_speech(r["project_id"]):
+                    _busy.add("listen:" + r["id"])
+                    _spawn(_listen(r["id"]))
             for r in db.query("SELECT DISTINCT project_id FROM prod_media WHERE status='watching'"):
                 pid = r["project_id"]
                 if pid not in watching and not watching:      # one project on the GPU at a time
@@ -1632,7 +2371,8 @@ def view(pid: str) -> dict:
              "height": info.get("height"),
              "thumb": f"/api/editor/{pid}/media/{r['id']}/thumb.jpg" if r["thumb"] else None,
              "preview": f"/api/editor/{pid}/media/{r['id']}/preview" if r["proxy"] or r["kind"] == "music"
-             else None}
+             else None, "taken": info.get("taken"), "place": geo.label(info.get("place")) or None,
+             "speech": len(an.get("speech") or []) if r["kind"] == "video" else None}
         if r["kind"] == "video":
             v["moments"] = [{"id": f"V{r['idx']}.{m['k']}", "k": m["k"], "from": m["from"], "to": m["to"],
                              "what": m.get("what"), "who": m.get("who"), "shot": m.get("shot"),
@@ -1649,9 +2389,11 @@ def view(pid: str) -> dict:
                      sections=an.get("sections") or [])
         items.append(v)
     cut = _cut_state(pid)
-    return {"items": items, "recommend": recommend(pid) if items else None,
+    return {"items": items, "recommend": recommend(pid) if items else None, **cutkinds.for_ui(),
             "cut": {k: cut.get(k) for k in ("status", "stage", "settings", "summary", "note", "error",
-                                            "film_s", "started", "at", "parts", "title")},
+                                            "film_s", "started", "at", "parts", "title", "fixes")},
+            "last_song": bool(cut.get("music_clip") and db.one(
+                "SELECT 1 FROM prod_clips WHERE id=? AND status='ready'", (cut.get("music_clip"),))),
             "beats": cut.get("beats") or [], "limits": {"file_gb": 2, "items": MAX_ITEMS,
                                                          "chunk": CHUNK_BYTES}}
 
@@ -1670,13 +2412,29 @@ def describe_for_agent(pid: str) -> str:
     lines = [f"THE PERSON'S OWN FOOTAGE: {count['video']} videos, {count['photo']} photos, "
              f"{count['music']} songs; {busy} still being uploaded or watched. "
              f"Suggested: {rec['length']} s ({rec['length_why']}), {rec['aspect']} ({rec['aspect_why']}), "
-             f"pace {rec['pace']}."]
+             f"pace {rec['pace']}. Suggested kind: {rec['kind']} ({rec['kind_why']}); look "
+             f"{rec['theme']}."]
+    meta = []
+    if rec.get("places"):
+        meta.append("filmed in " + ", ".join(rec["places"][:6]))
+    if rec.get("days"):
+        meta.append(f"over {rec['days']} day{'s' if rec['days'] != 1 else ''}")
+    if rec.get("talk"):
+        meta.append(f"{rec['talk']} pieces of someone talking ({rec['talk_s']} s; T ids)")
+    if rec.get("trip_title"):
+        meta.append(f"a trip title could be \"{rec['trip_title']}\"")
+    if meta:
+        lines.append("When/where/talk: " + "; ".join(meta) + ".")
+    lines.append(cutkinds.planner_brief())
     if cut.get("status"):
         lines.append(f"Cut: {cut.get('status')} -- {cut.get('stage')}"
                      + (f"; {cut.get('summary')}" if cut.get("summary") else "")
                      + (f"; settings {json.dumps(cut.get('settings'))}" if cut.get("settings") else ""))
     lines += [f"  {x['id']} {'photo' if x['kind'] == 'photo' else str(x['seconds']) + 's'} "
-              f"score {x['score']}: {x.get('what') or x['name']}" for x in top]
+              f"score {x['score']}: {x.get('what') or x['name']}"
+              + (f" [{', '.join(x['roles'][:3])}]" if x.get("roles") else "")
+              + (f" SAYS \"{cutkinds._short(x.get('says') or '', 80)}\"" if x.get("talk") else "")
+              for x in top]
     return "\n".join(lines)
 
 
@@ -1788,6 +2546,26 @@ async def api_preview(pid: str, mid: str, request: Request):
 async def api_cut(pid: str, request: Request):
     user, project = _prod(request, pid)
     return start_cut(project, user, await request.json())
+
+
+@router.get("/api/editor/{pid}/library")
+async def api_library(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    return library(pid, user)
+
+
+@router.post("/api/editor/{pid}/library/import")
+async def api_library_import(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    b = await request.json()
+    return import_items(project, user, b.get("ids") or [])
+
+
+@router.post("/api/editor/{pid}/cut/look")
+async def api_cut_look(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    b = await request.json()
+    return set_look(project, str(b.get("theme") or ""))
 
 
 @router.post("/api/editor/{pid}/cut/stop")

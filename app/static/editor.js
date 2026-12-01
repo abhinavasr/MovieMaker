@@ -1505,13 +1505,38 @@
   function foDefaults() {
     const F = S.footage, rec = F.recommend || {}, cut = F.cut || {}, set = cut.settings || {};
     const songs = F.items.filter((i) => i.kind === "music" && i.status !== "failed");
-    return {brief: set.brief || S.story || "", length: set.length ?? "auto", pace: set.pace || "auto",
+    const kind = set.kind || S.format_answers?.cut_kind || rec.kind || "montage";
+    return {kind, answers: JSON.parse(JSON.stringify(set.answers || {})), theme: set.theme_choice || "auto",
+      brief: set.brief || S.story || "", length: set.length ?? "auto", pace: set.pace || "auto",
       music: set.music?.kind && (set.music.kind !== "song" || songs.some((x) => x.id === set.music.media)) ? set.music.kind : (songs.length ? "song" : "write"),
       song: set.music?.media || songs[0]?.id || null, mood: set.music?.mood || "", aspect: S.aspect,
       keep_sound: !!set.keep_sound};
   }
   function foChips(name, opts, cur, recKey) {
     return `<div class="fo-chips" role="radiogroup" data-fo="${name}">${opts.map(([v, t, sub]) => `<button type="button" role="radio" aria-checked="${String(v) === String(cur)}" class="fo-chip ${String(v) === String(cur) ? "on" : ""}" data-v="${esc(v)}">${esc(t)}${String(v) === String(recKey) ? ` <span class="rec" title="Suggested for your footage">★</span>` : ""}${sub ? `<small>${esc(sub)}</small>` : ""}</button>`).join("")}</div>`;
+  }
+  function foAutoTheme(f, rec) {
+    if (f.kind !== "montage") return ((S.footage.kinds || []).find((k) => k.key === f.kind) || {}).theme;
+    return rec?.theme || "natural";
+  }
+  // The kind's own questions (cutkinds.KINDS[...].ask): few, pre-filled, all optional but the name.
+  function foAsk(K, f, rec) {
+    const A = f.answers;
+    if (f.kind === "montage") return `<div class="fo-step"><span class="n">2</span><b>What is it about?</b></div>
+      <label class="ed-field"><textarea id="fo-brief" rows="3" maxlength="1500" placeholder="Who or what to focus on, and what to leave out. e.g. “Our Goa trip: the beach, the food, the four of us. Not the airport.”">${esc(f.brief)}</textarea></label>`;
+    const rows = (K.ask || []).map((q) => {
+      const v = A[q.key];
+      if (q.type === "text") return `<label class="ed-field">${esc(q.label)}${q.optional ? ` <span class="ed-note">(optional)</span>` : ""}<input data-fa="${q.key}" value="${esc(v ?? "")}" maxlength="${q.max || 60}" placeholder="${esc(q.placeholder || "")}"></label>`;
+      if (q.type === "textarea") return `<details class="fo-more" ${v ? "open" : ""}><summary>${esc(q.label)} <span class="ed-note">(optional)</span></summary><textarea data-fa="${q.key}" rows="5" maxlength="${q.max || 2000}" placeholder="${esc(q.placeholder || "")}">${esc(v ?? "")}</textarea></details>`;
+      if (q.type === "list") { const vals = Array.isArray(v) ? v : []; return `<div class="ed-field">${esc(q.label)}${[0, 1, 2].slice(0, q.n || 3).map((i) => `<input data-fal="${q.key}" data-i="${i}" value="${esc(vals[i] || "")}" maxlength="${q.max || 48}" placeholder="${esc((q.placeholder || [])[i] || "")}">`).join("")}${q.help ? `<span class="ed-note">${esc(q.help)}</span>` : ""}</div>`; }
+      if (q.type === "switch") return `<label class="ed-switch"><input type="checkbox" data-fas="${q.key}" ${v ? "checked" : ""}> ${esc(q.label)}${q.key === "talk" && rec ? ` <span class="ed-note">— ${rec.talk ? `${rec.talk} bit${rec.talk === 1 ? "" : "s"} of talking found (${rec.talk_s} s)` : "no talking found in your clips"}</span>` : ""}</label>${q.help ? `<div class="ed-note">${esc(q.help)}</div>` : ""}`;
+      if (q.type === "chips") { const opts = q.options.map((o) => Array.isArray(o) ? o : [o, o]); const cur = v ?? q.default; const custom = q.custom && cur && !opts.some((o) => o[0] === cur);
+        return `<div class="ed-field">${esc(q.label)}${foChips("fa:" + q.key, opts, custom ? "" : cur, null)}${q.custom ? `<input data-fa="${q.key}" value="${custom ? esc(cur) : ""}" maxlength="40" placeholder="or your own words">` : ""}</div>`; }
+      return "";
+    }).join("");
+    const ph = {product: "e.g. “Show the colours. Not the box.”", recipe: "e.g. “More of the sizzling. Skip the washing up.”", travel: "e.g. “Not the airport. More of the food.”"}[f.kind] || "";
+    const extra = `<label class="ed-field">Anything to focus on or leave out? <span class="ed-note">(optional)</span><textarea id="fo-brief" rows="2" maxlength="1500" placeholder="${esc(ph)}">${esc(f.brief)}</textarea></label>`;
+    return `<div class="fo-step"><span class="n">2</span><b>${esc(K.name)}: a few details</b></div>${rows}${extra}`;
   }
   function paintFootage() {
     const v = $("v-footage");
@@ -1526,6 +1551,9 @@
       f.music = "song"; f.song = F.items.find((i) => i.kind === "music" && i.status !== "failed").id;
     }
     const vids = F.items.filter((i) => i.kind === "video"), pics = F.items.filter((i) => i.kind === "photo"), songs = F.items.filter((i) => i.kind === "music");
+    const K = (F.kinds || []).find((k) => k.key === f.kind) || (F.kinds || [])[0] || {ask: []};
+    if (f.kind === "travel" && f.answers.title == null && rec?.trip_title) f.answers.title = rec.trip_title;
+    if (f.kind === "travel" && f.answers.talk == null) f.answers.talk = !!(rec && rec.talk);
     const busy = F.items.filter((i) => ["uploading", "preparing", "analysing", "watching"].includes(i.status)).length + Object.keys(FO.up).length;
     const running = ["queued", "music", "watching", "planning", "applying"].includes(cut.status);
     const total = vids.reduce((a, i) => a + (i.seconds || 0), 0);
@@ -1542,29 +1570,35 @@
           <span>Drop them here, click to choose, or paste (Ctrl+V / ⌘V). Phone videos up to 2 GB each, up to ${F.limits.items} files.</span>
           <small>Uploads carry on after a dropped connection; if you reload, pick the same files again and they continue where they stopped.</small>
         </label>
+        <button type="button" class="ed-btn sm fo-libbtn" id="fo-lib">📚 Add from my library <span class="ed-note">— footage and studio clips from your other productions, already watched</span></button>
         <div class="fo-grid" id="fo-grid"></div>
       </div>
       <aside class="fo-side">
         <div class="fo-card">
           <h3>✨ Make the cut</h3>
-          <p class="ed-note">The studio has watched your clips and picks the best moments, then cuts them on the beat of the music. Everything it makes stays editable shot by shot.</p>
-          ${rec ? `<div class="fo-rec">Suggested for your footage: <b>${rec.length} s</b>, <b>${rec.aspect}</b>, <b>${rec.pace}</b> pace <span class="ed-note">— ${esc(rec.length_why)}; ${esc(rec.aspect_why)}.</span></div>` : ""}
-          <div class="fo-step"><span class="n">1</span><b>Music</b></div>
-          ${foChips("music", [["song", "♫ My song", songs.length ? "" : "upload it on the left"], ["write", "✨ Write one for me", "made to fit the length"], ["none", "🔈 No music", "keep the clips' sound"]], f.music)}
+          <p class="ed-note">The studio has watched your clips and picks the best moments for the kind of video you want, then cuts them on the beat of the music. Everything it makes stays editable shot by shot.</p>
+          <div class="fo-step"><span class="n">1</span><b>What kind of video?</b></div>
+          <div class="fo-kinds" role="radiogroup">${(F.kinds || []).map((k) => `<button type="button" role="radio" aria-checked="${f.kind === k.key}" class="fo-kind ${f.kind === k.key ? "on" : ""}" data-kind="${k.key}"><span class="i">${k.icon}</span><b>${esc(k.name)}</b><small>${esc(k.tagline)}</small>${rec && rec.kind === k.key ? `<span class="rec" title="${esc(rec.kind_why)}">★ suggested</span>` : ""}</button>`).join("")}</div>
+          ${rec && rec.kind_why ? `<div class="ed-note">★ ${esc(rec.kind_why)}${rec.places && rec.places.length ? ` · filmed in ${esc(rec.places.slice(0, 4).join(", "))}` : ""}${rec.talk ? ` · ${rec.talk} bit${rec.talk === 1 ? "" : "s"} of talking found` : ""}</div>` : ""}
+          ${foAsk(K, f, rec)}
+          <div class="fo-step"><span class="n">3</span><b>Look</b></div>
+          ${foChips("theme", [["auto", "Suggested", F.themes.find((t) => t.key === foAutoTheme(f, rec))?.name || ""], ...(F.themes || []).map((t) => [t.key, t.name, t.sub])], f.theme, null)}
+          <div class="fo-step"><span class="n">4</span><b>Music</b></div>
+          ${foChips("music", [["song", "♫ My song", songs.length ? "" : "upload it on the left"], ...(F.last_song ? [["last", "↺ Keep the last song", "from your last cut, no waiting"]] : []), ["library", "📚 From my library", "a song you made or used before"], ["write", "✨ Write a new one", "made to fit the look and length"], ["none", "🔈 No music", "keep the clips' sound"]], f.music)}
           ${f.music === "song" ? (songs.length ? `<label class="ed-field">Which song<select id="fo-song">${songs.map((x) => `<option value="${x.id}" ${x.id === f.song ? "selected" : ""}>${esc(x.name)}${x.bpm ? ` · ${Math.round(x.bpm)} BPM · ${x.parts} parts` : x.status !== "ready" ? " · " + esc(x.message) : ""}</option>`).join("")}</select></label>` : `<div class="ed-note warn">Add a song with the box on the left (mp3, m4a, wav). Only use music you have the right to use.</div>`) : ""}
-          ${f.music === "write" ? `<label class="ed-field">What should it sound like? <span class="ed-note">(optional)</span><input id="fo-mood" value="${esc(f.mood)}" maxlength="200" placeholder="e.g. upbeat summer pop with guitar"></label><div class="fo-moods">${MOODS.map((m) => `<button type="button" class="fo-mood" data-mood="${esc(m)}">${esc(m)}</button>`).join("")}</div>` : ""}
-          <div class="fo-step"><span class="n">2</span><b>What is it about?</b></div>
-          <label class="ed-field"><textarea id="fo-brief" rows="3" maxlength="1500" placeholder="Who or what to focus on, and what to leave out. e.g. “Our Goa trip: the beach, the food, the four of us. Not the airport.”">${esc(f.brief)}</textarea></label>
-          <div class="fo-step"><span class="n">3</span><b>Length</b></div>
-          ${foChips("length", [["auto", "Suggested", rec ? rec.length + " s" : ""], ...lenOpts], f.length, null)}
-          <div class="fo-step"><span class="n">4</span><b>Pace</b></div>
-          ${foChips("pace", paceOpts, f.pace, rec && f.pace !== "auto" ? rec.pace : null)}
-          <div class="fo-step"><span class="n">5</span><b>Shape</b></div>
+          ${f.music === "write" ? `<label class="ed-field">What should it sound like? <span class="ed-note">(optional — the look's music otherwise)</span><input id="fo-mood" value="${esc(f.mood)}" maxlength="200" placeholder="e.g. upbeat summer pop with guitar"></label><div class="fo-moods">${MOODS.map((m) => `<button type="button" class="fo-mood" data-mood="${esc(m)}">${esc(m)}</button>`).join("")}</div>` : ""}
+          ${f.kind === "product" ? `<div class="ed-note">Length and shape follow “Where will it run?”.</div>` : `
+          <div class="fo-step"><span class="n">5</span><b>Length</b></div>
+          ${f.kind === "montage" ? foChips("length", [["auto", "Suggested", rec ? rec.length + " s" : ""], ...lenOpts], f.length, null)
+            : foChips("length", (K.lengths || []).map((x) => [x, x >= 120 ? `${x / 60} min` : `${x} s`, f.kind === "travel" ? ({60: "Reel", 180: "short film", 300: "YouTube"})[x] || "" : ""]), f.length === "auto" ? K.length : f.length, null)}
+          ${f.kind === "montage" ? `<div class="fo-step"><span class="n">6</span><b>Pace</b></div>${foChips("pace", paceOpts, f.pace, rec && f.pace !== "auto" ? rec.pace : null)}` : ""}
+          <div class="fo-step"><span class="n">${f.kind === "montage" ? 7 : 6}</span><b>Shape</b></div>
           ${foChips("aspect", shapeOpts, f.aspect, rec ? rec.aspect : null)}
-          ${f.aspect === "9:16" && rec && rec.aspect === "16:9" ? `<div class="ed-note">Most of your videos are wide. In 9:16 each shot is cropped around its subject; shots with people at both sides are shown whole over a soft blurred fill.</div>` : ""}
-          ${f.music !== "none" ? `<label class="ed-switch fo-sound"><input type="checkbox" id="fo-keep" ${f.keep_sound ? "checked" : ""}> Keep the clips' own sound under the music</label>` : ""}
+          ${f.aspect === "9:16" && rec && rec.aspect === "16:9" ? `<div class="ed-note">Most of your videos are wide. In 9:16 each shot is cropped around its subject; shots with people at both sides are shown whole over a soft blurred fill.</div>` : ""}`}
+          ${f.music !== "none" && f.kind === "montage" ? `<label class="ed-switch fo-sound"><input type="checkbox" id="fo-keep" ${f.keep_sound ? "checked" : ""}> Keep the clips' own sound under the music</label>` : ""}
           ${cut.status === "done" && !running ? `<div class="fo-done"><b>✓ ${esc(cut.title || "Your cut")}</b><span>${esc(cut.summary || "")}</span>${cut.note ? `<p>${esc(cut.note)}</p>` : ""}
-            <div class="row"><button class="ed-btn sm gold" id="fo-watch" type="button">▶ Watch it</button><button class="ed-btn sm" id="fo-again" type="button" title="Same choices, a different arrangement">↻ Another arrangement</button><button class="ed-btn sm outline" id="fo-export" type="button">⤓ Export</button></div></div>` : ""}
+            <div class="row"><button class="ed-btn sm gold" id="fo-watch" type="button">▶ Watch it</button><button class="ed-btn sm" id="fo-again" type="button" title="Same choices, a different arrangement">↻ Another arrangement</button><button class="ed-btn sm outline" id="fo-export" type="button">⤓ Export</button></div>
+            <div class="fo-look"><span class="ed-note">Try another look on this cut — same moments and music, re-coloured in seconds:</span>${foChips("relook", (F.themes || []).map((t) => [t.key, t.name]), cut.settings?.theme, null)}</div></div>` : ""}
           <div class="fo-go">${running ? `<div class="fo-run"><div class="t">⏳ ${esc(cut.stage || "Working")}</div><div class="bar live"><i style="width:30%"></i></div><button class="ed-btn sm danger" id="fo-stop" type="button">■ Stop</button></div>`
             : `<button class="ed-btn gold" id="fo-make" type="button" ${vids.length + pics.length ? "" : "disabled"}>${cut.status === "done" ? "↻ Make a new cut" : "✨ Make the cut"}</button>
                <div class="ed-note">${!(vids.length + pics.length) ? "Add your videos and photos first." : busy ? `It starts once your ${busy} file${busy === 1 ? " is" : "s are"} ready; you can press it now.` : S.shots.length && cut.status !== "done" ? "This replaces the shots in this production. Your footage stays." : cut.status === "done" ? "Replaces the current cut. Your changes to it are lost; your footage stays." : `Uses ${rec ? rec.items : 0} moments from your files.`}</div>`}
@@ -1575,6 +1609,41 @@
       </aside></div>`;
     foPaintCards();
     foWire();
+  }
+  // Reuse what the person made or uploaded before (2026-12-01: "enable users to reuse the
+  // audio/music/shots ... from previous sessions" -- and "not always, give option": only what
+  // they tick comes in).
+  async function foLibrary(mode) {
+    let L;
+    try { L = await api(`/api/editor/${PID}/library`); } catch (e) { toast(e.message); return; }
+    const pick = new Set();
+    const card = (id, thumb, title, sub, video) => `<label class="fo-libitem"><input type="${mode === "songs" ? "radio" : "checkbox"}" name="lib" value="${id}">${video ? `<video src="${esc(video)}#t=0.5" preload="metadata" muted playsinline></video>` : thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : `<span class="ph">${mode === "songs" ? "♫" : "🎬"}</span>`}<span class="t"><b>${esc(title)}</b><small>${esc(sub)}</small></span></label>`;
+    let body;
+    if (mode === "songs") {
+      body = L.songs.length ? `<div class="fo-libgrid">${L.songs.map((x) => card(x.id, null, x.name, [x.seconds ? foSecs(x.seconds) : "", x.bpm ? Math.round(x.bpm) + " BPM" : "", x.from].filter(Boolean).join(" · "))).join("")}</div>`
+        : `<div class="ed-note">No songs yet. Songs the studio writes for you, and songs you upload, show up here for your next videos.</div>`;
+    } else {
+      const secs = L.footage.map((p) => `<h4>${esc(p.title)} <button type="button" class="ed-btn sm" data-all="${p.project_id}">Select all</button></h4><div class="fo-libgrid" data-proj="${p.project_id}">${p.items.map((x) => card(x.id, x.thumb, x.name, [x.kind === "photo" ? "photo" : foSecs(x.seconds), x.place, x.what].filter(Boolean).join(" · "))).join("")}</div>`).join("");
+      const clips = L.clips.length ? `<h4>Clips the studio made for you</h4><div class="ed-note">These are watched again when added (a minute or so).</div><div class="fo-libgrid">${L.clips.map((x) => card(x.id, null, x.title, [foSecs(x.seconds), x.from].join(" · "), x.preview)).join("")}</div>` : "";
+      body = secs || clips ? secs + clips : `<div class="ed-note">Nothing from other productions yet.</div>`;
+    }
+    modal(`<h3>${mode === "songs" ? "📚 A song from your library" : "📚 Add from your library"}</h3>
+      <p class="ed-note">${mode === "songs" ? "Pick one: it is added to this production's songs and used for the cut — nothing is written again." : "Tick what to bring in. Your footage arrives already watched — no upload and no waiting."}</p>
+      <div class="fo-lib">${body}</div>
+      <div class="row" style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px"><button class="ed-btn sm" data-act="cancel" type="button">Cancel</button><button class="ed-btn sm gold" data-act="add" type="button">${mode === "songs" ? "Use this song" : "Add the selected"}</button></div>`, async (act) => {
+      if (act !== "add") return true;
+      const ids = [...$("sheet").querySelectorAll("input[name=lib]:checked")].map((i) => i.value);
+      if (!ids.length) { toast(mode === "songs" ? "Pick a song first" : "Tick something first"); return false; }
+      try {
+        const r = await api(`/api/editor/${PID}/library/import`, {ids});
+        if (mode === "songs" && r.added.length) { FO.form.music = "song"; FO.form.song = r.added[0]; FO.form.touched.music = true; }
+        toast(mode === "songs" ? "Song added — it is ready in a moment" : `${r.added.length} added${r.to_prepare ? ` · ${r.to_prepare} being watched` : ""}`);
+        load(true);
+      } catch (e) { toast(e.message); return false; }
+      return true;
+    });
+    $("sheet").classList.add("wide");
+    $("sheet").querySelectorAll("[data-all]").forEach((b) => b.onclick = (e) => { e.preventDefault(); e.stopPropagation(); $("sheet").querySelectorAll(`[data-proj="${b.dataset.all}"] input`).forEach((i) => { i.checked = true; }); });
   }
   function foPaintCards() {
     const g = $("fo-grid"); if (!g) return;
@@ -1606,12 +1675,20 @@
     ["dragleave", "drop"].forEach((t) => drop.addEventListener(t, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
     drop.addEventListener("drop", (e) => foUpload([...e.dataTransfer.files]));
     drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $("fo-file").click(); } });
-    v.querySelectorAll("[data-fo]").forEach((g) => g.onclick = (e) => { const b = e.target.closest("[data-v]"); if (!b) return;
-      let val = b.dataset.v; if (["15", "30", "60"].includes(val)) val = +val; f[g.dataset.fo] = val; f.touched[g.dataset.fo] = true;
+    v.querySelectorAll("[data-kind]").forEach((b) => b.onclick = () => { f.kind = b.dataset.kind; f.touched.kind = true; f.length = "auto"; paintFootage(); });
+    v.querySelectorAll("[data-fa]").forEach((el) => el.oninput = () => { f.answers[el.dataset.fa] = el.value; });
+    v.querySelectorAll("[data-fal]").forEach((el) => el.oninput = () => { const k = el.dataset.fal; const arr = Array.isArray(f.answers[k]) ? f.answers[k] : []; arr[+el.dataset.i] = el.value; f.answers[k] = arr; });
+    v.querySelectorAll("[data-fas]").forEach((el) => el.onchange = () => { f.answers[el.dataset.fas] = el.checked; });
+    v.querySelectorAll("[data-fo]").forEach((g) => g.onclick = async (e) => { const b = e.target.closest("[data-v]"); if (!b) return;
+      if (g.dataset.fo === "relook") { try { await api(`/api/editor/${PID}/cut/look`, {theme: b.dataset.v}); toast("New look: the shots are being re-coloured"); load(true); } catch (err) { toast(err.message); } return; }
+      if (g.dataset.fo.startsWith("fa:")) { f.answers[g.dataset.fo.slice(3)] = b.dataset.v; paintFootage(); return; }
+      if (g.dataset.fo === "music" && b.dataset.v === "library") { foLibrary("songs"); return; }
+      let val = b.dataset.v; if (/^\d+$/.test(val)) val = +val; f[g.dataset.fo] = val; f.touched[g.dataset.fo] = true;
       if (g.dataset.fo === "music" && val === "song" && !(f.length !== "song")) f.length = "auto";
       if (g.dataset.fo === "music" && val !== "song" && f.length === "song") f.length = "auto";
       paintFootage(); });
     if ($("fo-song")) $("fo-song").onchange = (e) => { f.song = e.target.value; };
+    if ($("fo-lib")) $("fo-lib").onclick = () => foLibrary("footage");
     if ($("fo-mood")) $("fo-mood").oninput = (e) => { f.mood = e.target.value; };
     v.querySelectorAll("[data-mood]").forEach((b) => b.onclick = () => { f.mood = b.dataset.mood; $("fo-mood").value = f.mood; });
     $("fo-brief").oninput = (e) => { f.brief = e.target.value; };
@@ -1620,8 +1697,17 @@
       const cut = S.footage.cut || {};
       if ((cut.status === "done" || (S.shots.length && !S.footage.cut?.status)) && !again &&
           !confirm(cut.status === "done" ? "Make a new cut? It replaces the current one, with any changes you made to it." : "Make the cut? It replaces the shots in this production.")) return;
-      const body = {brief: f.brief, length: f.length, pace: f.pace, aspect: f.aspect, keep_sound: f.music === "none" ? true : f.keep_sound,
-        music: {kind: f.music, media: f.song, mood: f.mood}};
+      const K = (S.footage.kinds || []).find((k) => k.key === f.kind) || {};
+      if (f.kind === "product" && !(f.answers.name || "").trim()) { toast("Give the product's name first"); return; }
+      if (f.kind === "recipe" && !(f.answers.dish || "").trim()) { toast("Give the dish's name first"); return; }
+      const answers = {...f.answers}; if (Array.isArray(answers.features)) answers.features = answers.features.filter((x) => (x || "").trim());
+      // "Another arrangement" = the same choices, so the same written song (if there is one).
+      const musicKind = again && f.music === "write" && S.footage.last_song ? "last" : f.music;
+      const body = {kind: f.kind, theme: f.theme, answers, brief: f.brief,
+        length: f.kind === "product" ? "auto" : f.kind === "montage" ? f.length : (f.length === "auto" ? K.length : f.length),
+        pace: f.kind === "montage" ? f.pace : "auto", aspect: f.kind === "product" ? null : f.aspect,
+        keep_sound: f.music === "none" ? true : (f.kind === "montage" && f.keep_sound),
+        music: {kind: musicKind, media: f.song, mood: f.mood}};
       try { await api(`/api/editor/${PID}/cut`, body); toast("Making the cut…"); load(true); } catch (e) { toast(e.message); }
     };
     if ($("fo-make")) $("fo-make").onclick = () => make(false);
@@ -1724,6 +1810,11 @@
       <div class="ed-group"><h3>Framing <span class="c ed-note">for ${esc(S.aspect)}</span></h3>
         ${foChips("fs-fit", [["0", "Fill the frame", "cropped around the subject"], ["1", "Whole picture", "over a soft blurred fill"]], fr.fit ? "1" : "0")}
         ${!fr.fit ? `<label class="ed-field">Keep in view: left ↔ right<input id="fs-x" type="range" min="0" max="100" value="${fr.x ?? 50}"></label>` : ""}</div>
+      <div class="ed-group"><h3>Words on screen${o.caption?.style ? ` <span class="c ed-note">${esc(({title: "title", caption: "caption", step: "recipe step", label: "ingredients", place: "place card", cta: "end card: name / offer / button"})[o.caption.style] || o.caption.style)}</span>` : ""}</h3>
+        <label class="ed-field"><textarea id="fs-cap" rows="${o.caption?.style === "cta" || o.caption?.style === "label" ? 3 : 2}" maxlength="200" placeholder="No words on this shot. Type to add a caption.">${esc(o.caption?.text || "")}</textarea></label>
+        <div class="ed-note">Changes when you leave the box; the shot is re-made in a few seconds.</div>
+        ${o.subs?.length ? `<label class="ed-switch"><input type="checkbox" id="fs-subs" ${o.subs_on !== false ? "checked" : ""}> Subtitles for the talking</label>` : ""}</div>
+      ${!photo && !o.talk ? `<div class="ed-group"><h3>Speed</h3>${foChips("fs-speed", [["1", "Normal"], ["2", "2×"], ["4", "4×"], ["6", "6×"]], String(Math.round(o.speed || 1)))}<div class="ed-note">Sped-up shots are silent and show more of the clip in the same time — good for stirring, simmering, a long walk.</div></div>` : o.talk ? `<div class="ed-group"><div class="ed-note">🗣 Someone talks in this shot: it keeps its own sound and the music goes quiet underneath.</div></div>` : ""}
       <div class="ed-group"><h3>Swap for another moment</h3><div class="fo-alts" id="fs-alts"><div class="ed-note">Loading…</div></div></div>
       <div class="ed-group"><label class="ed-field">Title<input data-f="title" value="${esc(sh.title)}" maxlength="80"></label></div>
       <div class="ed-group" style="display:flex;gap:6px;flex-wrap:wrap">${sh.clip ? `<a class="ed-btn sm" href="${esc(sh.clip)}" download>⤓ Clip</a>` : ""}<button class="ed-btn sm" id="ins-ask">✨ Ask about this shot</button></div>`;
@@ -1744,8 +1835,11 @@
     if ($("fs-secs")) $("fs-secs").onchange = (e) => src({seconds: +e.target.value}, "Updated");
     pane.querySelectorAll("[data-fo]").forEach((g) => g.onclick = (e) => { const b = e.target.closest("[data-v]"); if (!b) return;
       if (g.dataset.fo === "fs-move") src({move: b.dataset.v}, "Movement changed");
-      if (g.dataset.fo === "fs-fit") src({frame: {x: (o.frame || {}).x ?? 50, fit: b.dataset.v === "1"}}, "Framing changed"); });
+      if (g.dataset.fo === "fs-fit") src({frame: {x: (o.frame || {}).x ?? 50, fit: b.dataset.v === "1"}}, "Framing changed");
+      if (g.dataset.fo === "fs-speed") src({speed: +b.dataset.v}, +b.dataset.v > 1 ? `Sped up ${b.dataset.v}×` : "Normal speed"); });
     if ($("fs-x")) $("fs-x").onchange = (e) => src({frame: {x: +e.target.value, fit: false}}, "Framing changed");
+    if ($("fs-cap")) $("fs-cap").onchange = (e) => src({caption: {text: e.target.value}}, e.target.value.trim() ? "Caption changed" : "Caption removed");
+    if ($("fs-subs")) $("fs-subs").onchange = (e) => src({subs_on: e.target.checked}, e.target.checked ? "Subtitles on" : "Subtitles off");
     api(`/api/editor/${PID}/shots/${sh.id}/alternatives`).then((r) => {
       const box = $("fs-alts"); if (!box) return;
       box.innerHTML = r.items.length ? r.items.map((a) => `<button type="button" class="fo-alt" data-alt="${a.id}" title="${esc(a.what)}"><img src="${esc(a.thumb)}" alt="" loading="lazy"><span>${esc(a.id)} · ${a.score}</span><small>${esc(a.what.slice(0, 60))}${a.fits ? "" : " · shorter"}</small></button>`).join("")

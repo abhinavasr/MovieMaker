@@ -2103,7 +2103,7 @@ def _shot_context(pid: str, shot) -> str:
 @_owned(lambda *a, **k: (_arg(a, k, 0, "project")["id"], f"shot:{_arg(a, k, 2, 'shot_id')}:options"))
 async def picture_options(project, user: auth.User, shot_id: str, prompt: str = "",
                           count: int = 2, model: str | None = None,
-                          check: bool = True) -> list[str]:
+                          check: bool = True, alt: int = 0) -> list[str]:
     """Pictures for a shot, made with its references as sources so characters stay
     the same people. The person picks one (or the assistant does)."""
     pid = project["id"]
@@ -2156,7 +2156,9 @@ async def picture_options(project, user: auth.User, shot_id: str, prompt: str = 
         models = [shotpics.IDENTITY_MODEL] * count
     else:
         sources, who = shotpics.sources_for(user, pid, shot, plan, text)
-        models = [shotpics.option_model(i, chosen) for i in range(count)]
+        # `alt` starts further along the model list: a redraw after a rejected picture uses the
+        # OTHER model, not the same one again.
+        models = [shotpics.option_model(i + alt, chosen) for i in range(count)]
         steps = None
     if who:
         text += " " + who
@@ -2943,9 +2945,11 @@ async def _run_auto_shots() -> None:
                     if in_flight >= MAX_PICTURES_IN_FLIGHT:
                         keep.append(j)
                         continue
-                    # Two options (people: the identity model from cast cards / the master frame;
-                    # otherwise two models), the planner picks (shotpics).
-                    j["images"] = await picture_options(proj, user, shot["id"], "", 2, check=False)
+                    # ONE picture first; the reviewer judges it and a second is drawn only when it
+                    # fails (2026-12-01, the person: "we should not generate 2 image all the time
+                    # only to discard the second image 50% of times"). People: the identity model
+                    # from cast cards / the master frame; otherwise the first option model.
+                    j["images"] = await picture_options(proj, user, shot["id"], "", 1, check=False)
                     made += j["images"]
                 elif j["stage"] == "picture":
                     rows = [await images.refresh(i) for i in j["images"]]
@@ -2979,9 +2983,10 @@ async def _run_auto_shots() -> None:
                             j.setdefault("review", []).append(f"fixing {best[-6:]} ({score:.0f}/10): {fix[:160]}")
                             log.info("review %s: fixing %s (%.0f/10): %s", shot["id"], best, score, fix[:200])
                         elif res and score < shotpics.PASS_SCORE and not j.get("retried") and not derived:
-                            # Past saving: two more, and the best of all is kept.
+                            # Past saving: ONE more, with the other model where there is a choice,
+                            # and the better of the two is kept.
                             j["retried"] = 1
-                            more = await picture_options(proj, user, shot["id"], "", 2, check=False)
+                            more = await picture_options(proj, user, shot["id"], "", 1, check=False, alt=1)
                             made += more
                             j["images"] = j["images"] + more
                             j.setdefault("review", []).append(f"redrawing ({score:.0f}/10): "
@@ -4090,7 +4095,9 @@ def _mix_film(project) -> Path:
             lab = f"sa{i}"
             filters.append(f"[{i}:a]atrim=duration={s['seconds']},asetpts=PTS-STARTPTS,"
                            f"aresample=48000,adelay={int(t * 1000)}:all=1[{lab}]")
-            labels["shot"].append(lab)
+            # Someone talking in their own footage (travel / recipe / product cuts, 2026-12-01)
+            # is dialogue: the music ducks under it like under any spoken line.
+            labels["dialogue" if own and _jl(s["opts"], {}).get("talk") else "shot"].append(lab)
         t += float(s["seconds"] or 0)
     clips = db.query("SELECT * FROM prod_clips WHERE project_id=? AND status='ready' "
                      "ORDER BY start_s", (pid,))
@@ -4750,6 +4757,7 @@ def state(project, base: str) -> dict:
         "progress": drawing_progress(pid),
         "podcast": _podcast_view(pid),
         "footage": _footage_view(pid), "format": params.get("format") or "",
+        "format_answers": params.get("format_answers") or {},
         "image_model": params.get("image_model") or "",
         "wait_for_cast": params.get("wait_for_cast", True) is not False,
         "planner": cfg.PLANNER_MODEL,
@@ -5564,20 +5572,50 @@ async def _t_make_cut(user, args, base):
         s = db.one("SELECT id FROM prod_media WHERE project_id=? AND kind='music' AND status!='failed' "
                    "ORDER BY idx DESC LIMIT 1", (project["id"],))
         song = s["id"] if s else None
+    answers = args.get("answers") if isinstance(args.get("answers"), dict) else {}
+    # Models sometimes put the answers at the top level; take them from there too.
+    for k in ("name", "features", "offer", "cta", "where", "dish", "style", "recipe", "title", "talk"):
+        if k in args and k not in answers:
+            answers[k] = args[k]
     cut = footage.start_cut(project, user, {
         "brief": args.get("brief") or project["story"] or "", "length": args.get("seconds") or "auto",
         "pace": args.get("pace") or "auto", "aspect": args.get("aspect"),
+        "kind": args.get("kind") or "montage", "theme": args.get("theme") or "auto", "answers": answers,
         "keep_sound": args.get("keep_sound", music == "none"),
         "music": {"kind": music, "media": song, "mood": args.get("mood") or ""}})
-    return {"status": "the cut is being made (music, watching, planning, laying out on the beat); "
-                      "its progress shows on the Footage tab. Check footage_overview for the result.",
-            "settings": cut.get("settings")}
+    st = cut.get("settings") or {}
+    return {"status": f"the {st.get('kind', 'montage')} cut is being made (music, planning, laying out on "
+                      "the beat); its progress shows on the Footage tab. Check footage_overview for the result.",
+            "settings": st}
+
+
+async def _t_library(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    ids = args.get("import_ids")
+    if isinstance(ids, list) and ids:
+        out = footage.import_items(project, user, ids)
+        return {**out, "note": "footage arrives already watched; songs and studio clips are prepared in a "
+                               "moment. Use an imported song with make_cut music=song song_id=<its id>."}
+    lib = footage.library(project["id"], user)
+    return {"footage": [{"production": p["title"], "items": [{k: i.get(k) for k in ("id", "kind", "name", "seconds",
+                                                                                   "what", "place")} for i in p["items"]]}
+                        for p in lib["footage"][:15]],
+            "songs": [{k: x.get(k) for k in ("id", "name", "seconds", "bpm", "from")} for x in lib["songs"][:30]],
+            "clips": [{k: x.get(k) for k in ("id", "title", "seconds", "from")} for x in lib["clips"][:30]]}
+
+
+async def _t_cut_look(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    return footage.set_look(project, str(args.get("theme") or ""))
 
 
 async def _t_swap_footage(user, args, base):
     from app import footage
     project = _agent_project(user, args)
-    b = {k: args[k] for k in ("item", "in", "out", "move", "sound", "seconds") if k in args}
+    b = {k: args[k] for k in ("item", "in", "out", "move", "sound", "seconds", "caption", "speed", "subs_on")
+         if k in args}
     if "frame" in args and isinstance(args["frame"], dict):
         b["frame"] = args["frame"]
     footage.set_source(project, args["shot_id"], b)
@@ -5619,17 +5657,47 @@ AGENT_TOOLS = {
         "handler": _t_make_cut,
         "schema": {"type": "object", "required": ["project_id"], "properties": {
             **_PID, "brief": {"type": "string", "description": "what to focus on / leave out, in the person's words"},
+            "kind": {"type": "string", "enum": ["montage", "product", "recipe", "travel"],
+                     "description": "montage = moments cut to music; product = ad/showcase; recipe = cooking step by step; travel = vlog day by day"},
+            "theme": {"type": "string", "enum": ["auto", "natural", "energetic", "cinematic", "nostalgic", "dreamy",
+                                                 "chill", "fun", "clean", "adventure", "fresh"]},
+            "answers": {"type": "object", "description":
+                        "product {name,features[],offer,cta,where}; recipe {dish,style quick|talk,recipe}; "
+                        "travel {title,talk}. The person's words only; never invent claims or prices.",
+                        "properties": {"name": {"type": "string"}, "features": {"type": "array", "items": {"type": "string"}},
+                                       "offer": {"type": "string"}, "cta": {"type": "string"},
+                                       "where": {"type": "string", "enum": ["social", "store", "marketplace"]},
+                                       "dish": {"type": "string"}, "style": {"type": "string", "enum": ["quick", "talk"]},
+                                       "recipe": {"type": "string"}, "title": {"type": "string"},
+                                       "talk": {"type": "boolean"}}},
             "seconds": {"description": "15, 30, 60, \"song\" (the whole song) or \"auto\" (the suggestion)"},
             "pace": {"type": "string", "enum": ["auto", "calm", "upbeat", "energetic"]},
-            "music": {"type": "string", "enum": ["song", "write", "none"],
-                      "description": "song = their uploaded song; write = the studio writes one to fit; none = the clips' own sound"},
+            "music": {"type": "string", "enum": ["song", "write", "last", "none"],
+                      "description": "song = a song in this production (song_id); write = a NEW one; last = keep the last cut's song; none = clips' sound"},
             "song_id": {"type": "string"}, "mood": {"type": "string", "description": "for music=write"},
             "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1"]},
             "keep_sound": {"type": "boolean", "description": "keep the clips' own sound under the music"}}},
-        "description": "Cut the person's own footage to music: picks the best moments, snaps every "
-                       "cut to the beat, REPLACES the production's shots with footage/photo shots and "
+        "description": "Cut the person's own footage: a music montage, a product video, a recipe video "
+                       "or a travel vlog (kind). Picks the moments, adds the kind's captions/cards, snaps "
+                       "cuts to the beat, REPLACES the production's shots with footage/photo shots and "
                        "puts the music on the timeline. Ask before using it on a production that "
                        "already has shots the person worked on."},
+    "footage_library": {
+        "handler": _t_library, "light": True,
+        "schema": {"type": "object", "required": ["project_id"], "properties": {
+            **_PID, "import_ids": {"type": "array", "items": {"type": "string"},
+                                   "description": "ids to bring into this production (med_, mus_, sht_); omit to list"}}},
+        "description": "What the person made or uploaded before, in their other productions: footage (already "
+                       "watched), songs (studio-written or uploaded) and studio-rendered clips. OFFER these when "
+                       "they fit -- a song they used before, the same trip's clips -- and import only what the "
+                       "person chooses (saves upload, watching and music-writing time)."},
+    "set_cut_look": {
+        "handler": _t_cut_look, "light": True,
+        "schema": {"type": "object", "required": ["project_id", "theme"], "properties": {
+            **_PID, "theme": {"type": "string", "enum": ["natural", "energetic", "cinematic", "nostalgic", "dreamy",
+                                                         "chill", "fun", "clean", "adventure", "fresh"]}}},
+        "description": "Change the look of a finished footage cut (colour, fonts, transitions, opening and "
+                       "ending) without re-cutting: same moments, same music, shots re-rendered on the CPU."},
     "swap_footage": {
         "handler": _t_swap_footage, "light": True,
         "schema": {"type": "object", "required": ["project_id", "shot_id"], "properties": {
@@ -5638,11 +5706,15 @@ AGENT_TOOLS = {
             "in": {"type": "number"}, "out": {"type": "number"},
             "move": {"type": "string", "enum": ["in", "out", "left", "right", "still"]},
             "sound": {"type": "boolean"}, "seconds": {"type": "number", "description": "photos only"},
+            "caption": {"type": "string", "description": "the words on screen for this shot; empty removes them"},
+            "speed": {"type": "number", "description": "video only: 1 = normal, 2-6 = sped up (silent); never on talking"},
+            "subs_on": {"type": "boolean", "description": "show the subtitles of the talking in this shot"},
             "frame": {"type": "object", "properties": {"x": {"type": "integer"}, "fit": {"type": "boolean"}},
                       "description": "x 0-100 = what to keep in view left-right; fit = show the whole picture"}}},
         "description": "Change one footage/photo shot: another moment, a different part (in/out "
-                       "seconds of the source), the photo's movement, framing or the clip's own sound. "
-                       "Returns other moments that fit."},
+                       "seconds of the source), the photo's movement, framing, the clip's own sound, the "
+                       "caption on screen, speed (sped-up cooking) or subtitles. Returns other moments "
+                       "that fit."},
     "set_footage_use": {
         "handler": _t_footage_use, "light": True,
         "schema": {"type": "object", "required": ["project_id", "item", "use"], "properties": {

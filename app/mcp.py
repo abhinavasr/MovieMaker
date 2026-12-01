@@ -48,11 +48,15 @@ show the person the pictures and let them choose (choose_looks; their own pictur
 draw_scene_pictures -> render_video. Nothing is made with a character before their look is \
 chosen. edit_picture changes part of a picture and keeps the rest.
 
-THE PERSON'S OWN FOOTAGE: for a video made from their own videos and photos (a trip, an event, a \
-highlight reel), put the files in with add_footage (public URLs) or send them to the editor's \
-Footage tab (editor_url, files up to 2 GB); the studio watches them. Call footage for what it found \
-and its suggested length, shape and pace; ask ONE short round (length, music: their song / write \
-one / none, what to focus on), then make_cut. Fix single shots with swap_footage.
+THE PERSON'S OWN FOOTAGE: for a video made from their own videos and photos, put the files in with \
+add_footage (public URLs) or send them to the editor's Footage tab (editor_url, files up to 2 GB); \
+the studio watches them. Four kinds (make_cut kind): montage (moments cut to music), product (an ad: \
+answers name, up to 3 features, offer, cta, where), recipe (answers dish, style quick|talk, the \
+recipe) and travel (a vlog day by day: answers title, talk). Call footage for what it found, the \
+suggested kind, look, length and shape; ask ONE short round (the kind's few answers, music: their \
+song / write one / keep the last cut's song / none), then make_cut. Offer footage_library when \
+their earlier footage or songs fit (reuse only what they pick). Never invent product claims or prices. Fix single shots \
+with swap_footage (moment, caption, speed); change the whole look with set_cut_look.
 
 PODCASTS: for a podcast, debate, interview or two-person discussion episode, call make_podcast \
 (it researches the web, fact-checks, writes the script and builds an editor production with \
@@ -1360,6 +1364,20 @@ async def _make_cut(user, args, base):
     return out
 
 
+async def _footage_library(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    return await editor._t_library(user, args, base)
+
+
+async def _set_cut_look(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    out = await editor._t_cut_look(user, args, base)
+    out["editor_url"] = f"{base}/edit/{args['project_id']}?view=footage"
+    return out
+
+
 async def _swap_footage(user, args, base):
     from app import editor
     editor.production(user, str(args.get("project_id") or ""))
@@ -1451,29 +1469,58 @@ TOOLS = [
           "its moments (V<n>.<k>) and photos (P<n>) with descriptions and scores, the studio's "
           "suggested length / shape / pace with the reasons, and the state of the cut.",
           _footage, {"project_id": {"type": "string"}}, ["project_id"], read_only=True),
-    _tool("make_cut", "Cut the person's footage to music",
-          "Make a video from the person's own footage: the best moments, every cut on the beat. "
-          "music: song (their uploaded song), write (the studio writes one to fit; mood optional) or "
-          "none (the clips' own sound). seconds: 15, 30, 60, \"song\" or \"auto\" (the suggestion). "
-          "REPLACES the production's shots. Ask the person their choices first (one short round, "
-          "with the suggestions from `footage`); poll `footage` for the cut, then export with "
-          "render_video or send them to editor_url.",
+    _tool("make_cut", "Cut the person's footage into a video",
+          "Make a video from the person's own footage, every cut on the beat. kind: montage (best "
+          "moments to music), product (hook, hero with the name, one shot per feature with its "
+          "caption, in use, end card with name/offer/call to action), recipe (finished dish first, "
+          "ingredients, steps in filming order with numbered captions, long cooking sped up) or "
+          "travel (cold open, trip title, day/place cards from the files' time and GPS, talking kept "
+          "with subtitles). answers: product {name, features[], offer, cta, where: social|store|"
+          "marketplace}; recipe {dish, style: quick|talk, recipe}; travel {title, talk}. theme: auto or "
+          "a look (natural, energetic, cinematic, nostalgic, dreamy, chill, fun, clean, adventure, "
+          "fresh). music: song (their uploaded song), write (the studio writes one to fit) or none. "
+          "seconds: montage 15/30/60/song/auto; recipe 30/60/90; travel 60/180/300; product follows "
+          "where. REPLACES the production's shots. Ask the person first (one short round, with the "
+          "suggestions from `footage`); poll `footage` for the cut, then export with render_video "
+          "or send them to editor_url.",
           _make_cut, {"project_id": {"type": "string"}, "brief": {"type": "string"},
+                      "kind": {"type": "string", "enum": ["montage", "product", "recipe", "travel"]},
+                      "theme": {"type": "string", "enum": ["auto", "natural", "energetic", "cinematic",
+                                                           "nostalgic", "dreamy", "chill", "fun", "clean",
+                                                           "adventure", "fresh"]},
+                      "answers": {"type": "object"},
                       "seconds": {"type": "string", "description": "15, 30, 60, song or auto"},
                       "pace": {"type": "string", "enum": ["auto", "calm", "upbeat", "energetic"]},
-                      "music": {"type": "string", "enum": ["song", "write", "none"]},
+                      "music": {"type": "string", "enum": ["song", "write", "last", "none"]},
                       "song_id": {"type": "string"}, "mood": {"type": "string"},
                       "aspect": {"type": "string", "enum": ["9:16", "16:9", "1:1"]},
                       "keep_sound": {"type": "boolean"}}, ["project_id"]),
+    _tool("footage_library", "Reuse the person's earlier footage and songs",
+          "List what the person made or uploaded before in their other productions -- footage (already "
+          "watched), songs (studio-written or uploaded) and clips the studio rendered -- or, with import_ids, "
+          "bring the chosen ones into this production (no upload, no re-watching, no music writing). Offer "
+          "it; import only what the person picks. An imported song is used with make_cut music=song song_id.",
+          _footage_library, {"project_id": {"type": "string"},
+                             "import_ids": {"type": "array", "items": {"type": "string"}}}, ["project_id"]),
     _tool("swap_footage", "Change one shot of a footage cut",
           "Change one shot made from the person's footage: another moment (item V<n>.<k> or P<n>; "
           "if it is already in another shot the two trade), the part used (in/out seconds), the "
-          "photo's movement, framing {x 0-100, fit} or the clip's own sound.",
+          "photo's movement, framing {x 0-100, fit}, the clip's own sound, the caption on screen "
+          "(empty removes it), speed (1-6, silent when sped up; never on talking) or subs_on.",
           _swap_footage, {"project_id": {"type": "string"}, "shot_id": {"type": "string"},
+                          "caption": {"type": "string"}, "speed": {"type": "number"},
+                          "subs_on": {"type": "boolean"},
                           "item": {"type": "string"}, "in": {"type": "number"}, "out": {"type": "number"},
                           "move": {"type": "string", "enum": ["in", "out", "left", "right", "still"]},
                           "sound": {"type": "boolean"}, "seconds": {"type": "number"},
                           "frame": {"type": "object"}}, ["project_id", "shot_id"]),
+    _tool("set_cut_look", "Change the look of a footage cut",
+          "Change the look of a finished footage cut -- colour, fonts, transitions, opening and "
+          "ending -- without re-cutting: the same moments and music, the shots re-rendered in seconds.",
+          _set_cut_look, {"project_id": {"type": "string"},
+                          "theme": {"type": "string", "enum": ["natural", "energetic", "cinematic", "nostalgic",
+                                                               "dreamy", "chill", "fun", "clean", "adventure",
+                                                               "fresh"]}}, ["project_id", "theme"]),
     _tool("add_media", "Add pictures or audio by URL",
           "Add pictures (PNG/JPEG/WebP) or audio to a project from public http(s) URLs, in "
           "order. In a storyboard each picture becomes a scene; in a single clip each is a "

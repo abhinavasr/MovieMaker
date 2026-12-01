@@ -806,3 +806,32 @@ body:has(.ed) footer, body:has(.ed) .retention-note { display: none; }
 .el-fitem .bar { grid-column: 1 / -1; height: 4px; border-radius: 4px; background: var(--panel-3); overflow: hidden; }
 .el-fitem .bar i { display: block; height: 100%; background: var(--gold); transition: width .4s; }
 .el-ftot { font-size: .76rem; color: var(--muted); padding: 2px 4px; }
+
+/* Footage cut kinds and looks (2026-12-01) */
+.fo-kinds { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.fo-kind { font: inherit; text-align: left; display: flex; flex-direction: column; gap: 2px; padding: 10px 11px; border-radius: 12px;
+  border: 1px solid var(--line); background: var(--panel-2); color: inherit; cursor: pointer; position: relative; min-height: 78px; }
+.fo-kind .i { font-size: 1.35rem; line-height: 1; margin-bottom: 3px; }
+.fo-kind b { font-size: .84rem; }
+.fo-kind small { font-size: .7rem; color: var(--faint); line-height: 1.25; }
+.fo-kind .rec { position: absolute; top: 7px; right: 8px; color: var(--gold); font-size: .66rem; }
+.fo-kind:hover { border-color: color-mix(in srgb, var(--gold) 50%, var(--line)); }
+.fo-kind.on { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 14%, var(--panel-2)); }
+.fo-kind:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.fo-more summary { cursor: pointer; font-size: .8rem; }
+.fo-more textarea { width: 100%; margin-top: 6px; }
+.ed-field input[data-fal] + input[data-fal] { margin-top: 5px; }
+.fo-look { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
+@media (max-width: 420px) { .fo-kinds { grid-template-columns: 1fr 1fr; } .fo-kind { min-height: 70px; padding: 8px; } }
+/* Reuse from the library (2026-12-01) */
+.fo-libbtn { align-self: flex-start; margin: 2px 0 8px; }
+.fo-lib { max-height: 60vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; }
+.fo-lib h4 { margin: 10px 0 4px; font-size: .84rem; display: flex; gap: 8px; align-items: center; }
+.fo-libgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.fo-libitem { display: flex; flex-direction: column; gap: 4px; border: 1px solid var(--line); border-radius: 10px; padding: 6px; cursor: pointer; position: relative; background: var(--panel-2); }
+.fo-libitem input { position: absolute; top: 8px; left: 8px; z-index: 1; }
+.fo-libitem img, .fo-libitem video, .fo-libitem .ph { width: 100%; aspect-ratio: 16/10; object-fit: cover; border-radius: 6px; background: #000; display: grid; place-items: center; font-size: 1.4rem; }
+.fo-libitem .t { display: flex; flex-direction: column; font-size: .74rem; min-width: 0; }
+.fo-libitem .t b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fo-libitem .t small { color: var(--faint); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.fo-libitem:has(input:checked) { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 12%, var(--panel-2)); }

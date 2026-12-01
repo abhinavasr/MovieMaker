@@ -169,6 +169,39 @@ class Transcriber:
             chunks = out.get("chunks") or [{}]
             return (out.get("text") or "").strip(), chunks[0].get("language")
 
+    def segments(self, wav: np.ndarray, sr: int) -> tuple[list[dict], str | None]:
+        """Spoken lines with their times, for cutting footage between sentences (2026-12-01)."""
+        with self.lock:
+            if self.pipe is None:
+                found = sorted(glob.glob(WHISPER_GLOB))
+                if not found:
+                    raise RuntimeError("the transcription model is not installed")
+                from transformers import pipeline
+                log.info("loading whisper on cpu")
+                self.pipe = pipeline("automatic-speech-recognition", model=found[-1],
+                                     device="cpu", torch_dtype=torch.float32)
+            if sr != 16000:
+                import librosa
+                wav = librosa.resample(wav, orig_sr=sr, target_sr=16000)
+            lang = None                  # (a separate language pass doubled the time; not needed)
+            # 160 tokens per 30 s window is more than anyone says in 30 s (~90 words); without a
+            # cap, Whisper looping over noise ("add the egg and mix" x8) ran for minutes and
+            # held the lock that voice-clone transcription also waits on (2026-12-01).
+            out = self.pipe({"raw": wav, "sampling_rate": 16000}, chunk_length_s=30,
+                            batch_size=1, return_timestamps=True,
+                            generate_kwargs={"task": "transcribe", "max_new_tokens": 160,
+                                             "no_repeat_ngram_size": 6})
+            self.last = time.time()
+            segs = []
+            for c in out.get("chunks") or []:
+                a, b = (c.get("timestamp") or (None, None))
+                text = (c.get("text") or "").strip()
+                if a is None or not text:
+                    continue
+                b = b if b is not None else a + 2.0
+                segs.append({"from": round(float(a), 2), "to": round(float(b), 2), "text": text})
+            return segs, lang
+
     def unload_if_idle(self):
         if self.pipe is not None and time.time() - self.last > WHISPER_IDLE_S \
                 and self.lock.acquire(blocking=False):
@@ -420,6 +453,30 @@ async def transcribe_song(audio: UploadFile = File(...)):
         log.exception("song transcription failed")
         raise HTTPException(500, f"could not transcribe the track: {exc}")
     return {"text": text, "seconds": round(len(wav) / sr, 1)}
+
+
+MAX_SPEECH_S = 1200.0
+
+
+@app.post("/speech_marks")
+async def speech_marks(audio: UploadFile = File(...)):
+    """Where people speak in a video's sound, sentence by sentence (up to 20 minutes), so a
+    footage cut never cuts a sentence in half and keeps talk with its own sound. Send 16 kHz
+    mono wav. Lines Whisper invents over music or wind are dropped by the studio, not here."""
+    raw = await audio.read(200 * 1024 * 1024 + 1)
+    try:
+        wav, sr = sf.read(io.BytesIO(raw), dtype="float32", always_2d=False)
+    except Exception:                                          # noqa: BLE001
+        raise HTTPException(415, "the sound is not readable audio (send wav)")
+    if wav.ndim == 2:
+        wav = wav.mean(axis=1)
+    wav = wav[: int(MAX_SPEECH_S * sr)]
+    try:
+        segs, lang = await asyncio.to_thread(T.segments, wav, sr)
+    except Exception as exc:                                   # noqa: BLE001
+        log.exception("speech marks failed")
+        raise HTTPException(500, f"could not find the speech: {exc}")
+    return {"segments": segs, "language": lang, "seconds": round(len(wav) / sr, 1)}
 
 
 MAX_ANALYSE_S = 900.0
