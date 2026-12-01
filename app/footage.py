@@ -574,8 +574,8 @@ async def _listen(mid: str) -> None:
 
 def _wants_speech(pid: str) -> bool:
     """Listening costs ~2x a clip's length of CPU (and shares Whisper with voice cloning), so it
-    runs only for productions that will use talking: a kind that keeps it (travel, recipe,
-    product), chosen on the New production form or in a cut; a montage never listens."""
+    runs only for productions that will use talking: travel or recipe (chosen on the New
+    production form or in a cut), or a cut that asks to keep talking; a montage never listens."""
     p = db.one("SELECT params_json FROM projects WHERE id=?", (pid,))
     if p is None:
         return False
@@ -585,7 +585,7 @@ def _wants_speech(pid: str) -> bool:
     cut = params.get("_cut") or {}
     if cut.get("status") in ("queued", "music", "watching", "planning") and (cut.get("settings") or {}).get("keep_talk"):
         return True
-    return kind in ("travel", "recipe", "product")
+    return kind in ("travel", "recipe")      # product cuts use talking only when asked
 
 
 def speech_pending(pid: str) -> int:
