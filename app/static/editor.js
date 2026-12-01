@@ -664,7 +664,9 @@
         + (Player.playing ? "" : `<button class="ed-bigplay" id="bigplay" type="button" aria-label="Play with sound">▶</button>`)
         + (snd.tracks.length ? `<span class="ed-sound">🔊 ${esc(snd.tracks.join(" · "))}</span>` : `<span class="ed-sound none">🔇 No sound in this shot <button type="button" id="give-sound">Give it sound</button></span>`);
       fitFrame();
-      if ($("bigplay")) $("bigplay").onclick = () => { if ($("prange").value === "film") $("prange").value = "shot"; Player.play(); };
+      // Plays on through the next shots and scenes (2026-12-01: "stitch the scenes continuously
+      // when user clicks play"); "This shot only" is in the range menu.
+      if ($("bigplay")) $("bigplay").onclick = () => Player.play();
       if ($("give-sound")) $("give-sound").onclick = () => { setTab("shot"); $("pane-shot").scrollTop = 0; document.querySelector(".ed-silent")?.scrollIntoView({block: "start"}); };
     } else if (sh.picture) {
       const snd = soundUnder(sh);
@@ -1873,6 +1875,12 @@
     play() {
       if (!S || !S.shots.length) return;
       this.range = this.rangeNow();
+      if ($("prange").value === "film") {
+        // From the shot that is selected (or where it was paused), on to the end of the film.
+        const sh = shotById(sel.shot);
+        if (this.t >= this.range[1] - 0.05) this.t = 0;               // played to the end: from the top
+        else if (sh && (this.t < sh.start || this.t >= sh.start + sh.seconds)) this.t = sh.start;
+      }
       if (this.t < this.range[0] || this.t >= this.range[1] - 0.05) this.t = this.range[0];
       this.playing = true; this.last = performance.now(); this.curShot = null; $("play").textContent = "❚❚";
       requestAnimationFrame(() => this.tick());
@@ -1905,9 +1913,24 @@
         if (sh.scene_id !== sel.scene || sh.id !== sel.shot) { sel.shot = sh.id; sel.scene = sh.scene_id; paintCrumbs(); paintStrip(); if (view === "timeline" || true) paintTimeline(); }
         this.mode = sh.clip ? "" : "stage-img"; paintStage(sh);
         this.video = $("stage-v");
+        // The next clip was loaded in the background: put that element in, so the cut does not
+        // wait for a fresh load (a black flash between shots and scenes).
+        if (this.video && this.pre && this.pre.dataset.shot === sh.id && this.pre.readyState >= 2) {
+          const pre = this.pre; this.pre = null;
+          pre.id = "stage-v"; pre.className = this.video.className; pre.setAttribute("playsinline", "");
+          this.video.replaceWith(pre); this.video = pre;
+        }
         if (this.video) { this.video.currentTime = this.t - sh.start; this.video.muted = sh.make !== "perform" || S.mix.shot.mute; this.video.removeAttribute("controls"); this.video.volume = Math.min(1, amp(S.mix.shot.gain_db)); this.video.play().catch(() => {}); }
       }
       if (this.video && sh && sh.clip && Math.abs(this.video.currentTime - (this.t - sh.start)) > 0.35) this.video.currentTime = this.t - sh.start;
+      if (sh && this.t > sh.start + sh.seconds - 2.5) {
+        const i = S.shots.indexOf(sh), nx = S.shots[i + 1];
+        if (nx && nx.clip && (!this.pre || this.pre.dataset.shot !== nx.id) && nx.start < this.range[1]) {
+          const v = document.createElement("video");
+          v.preload = "auto"; v.muted = true; v.playsInline = true; v.dataset.shot = nx.id; v.src = nx.clip; v.load();
+          this.pre = v;
+        }
+      }
       const dlgOn = S.clips.some((c) => c.track === "dialogue" && c.status === "ready" && this.t >= c.start_s && this.t < c.start_s + (c.duration_s || 0));
       for (const c of S.clips) {
         if (c.status !== "ready" || !c.url) continue;
