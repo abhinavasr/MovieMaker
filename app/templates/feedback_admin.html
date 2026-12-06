@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Feedback · Story Studio{% endblock %}
+{% block body %}
+<h1>Feedback</h1>
+<p class="muted">What people sent with the 💬 Feedback button. Newest first.
+  <a href="/admin/feedback.json?status={{ status if status != 'all' else '' }}">JSON</a></p>
+
+<nav class="fb-tabs" aria-label="Filter">
+  {% for s, label in [("new", "New"), ("read", "Read"), ("done", "Done"), ("all", "All")] %}
+    <a href="?status={{ s }}" {% if status == s %}aria-current="page"{% endif %}>{{ label }}
+      <span class="muted">{{ total if s == "all" else counts.get(s, 0) }}</span></a>
+  {% endfor %}
+</nav>
+
+{% if not items %}
+  <p class="muted fb-empty">Nothing here.</p>
+{% endif %}
+{% for it in items %}
+<article class="card fb-item" data-id="{{ it.id }}">
+  <header class="fb-head">
+    <strong>{{ it.user }}</strong>
+    <span class="muted">{{ it.created }} UTC</span>
+    {% if it.page %}<a class="muted" href="{{ it.page }}">{{ it.page }}</a>{% endif %}
+    <span class="fb-st fb-{{ it.status }}">{{ it.status }}</span>
+  </header>
+  {% if it.text %}<p class="fb-text">{{ it.text }}</p>{% endif %}
+  {% if it.images %}
+  <div class="fb-imgs">
+    {% for src in it.images %}<a href="{{ src }}" target="_blank" rel="noopener"><img src="{{ src }}" alt="Attached picture {{ loop.index }}" loading="lazy"></a>{% endfor %}
+  </div>
+  {% endif %}
+  <details class="fb-ctx"><summary class="muted">Details</summary>
+    <pre>{{ it.context | tojson(indent=2) }}</pre></details>
+  <div class="fb-actions">
+    {% for s, label in [("read", "Mark read"), ("done", "Done"), ("new", "Back to new")] %}
+      {% if it.status != s %}<button class="btn tiny" type="button" data-st="{{ s }}">{{ label }}</button>{% endif %}
+    {% endfor %}
+    <input class="fb-note" type="text" value="{{ it.note }}" placeholder="Note to self (saved when you leave the box)" aria-label="Note">
+    <button class="btn tiny danger" type="button" data-del>Delete</button>
+  </div>
+</article>
+{% endfor %}
+{% endblock %}
+{% block scripts %}
+<script>
+document.querySelectorAll(".fb-item").forEach(function (card) {
+  var id = card.dataset.id;
+  function send(body) {
+    return fetch("/admin/feedback/" + id, {method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body)}).then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); });
+  }
+  card.querySelectorAll("[data-st]").forEach(function (b) {
+    b.addEventListener("click", function () { send({status: b.dataset.st}).then(function () { location.reload(); }); });
+  });
+  var note = card.querySelector(".fb-note");
+  note.addEventListener("change", function () { send({note: note.value}); });
+  card.querySelector("[data-del]").addEventListener("click", function () {
+    if (confirm("Delete this feedback and its pictures for good?")) send({delete: true}).then(function () { card.remove(); });
+  });
+});
+</script>
+{% endblock %}

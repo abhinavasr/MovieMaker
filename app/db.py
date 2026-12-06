@@ -359,6 +359,57 @@ CREATE TABLE IF NOT EXISTS prod_clips (
     created_at   REAL NOT NULL,
     updated_at   REAL NOT NULL
 );
+-- Templates people designed with the thinking model (app/vtemplates.py, 2026-12-01): the style
+-- layer over a footage cut. Kept until the owner deletes them (like trained voices); shared = in
+-- everyone's gallery (an admin publishes).
+-- What people tell us about the studio (app/feedback.py, 2026-12-05, the owner: "add a feedback in
+-- our studio so user can give text and image feedbacks that we will read whenever we want to
+-- iterate"). Images live in DATA_DIR/feedback/<id>/; kept until an admin deletes them.
+CREATE TABLE IF NOT EXISTS feedback (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    images     TEXT NOT NULL DEFAULT '[]',
+    page       TEXT,
+    project_id TEXT,
+    context    TEXT NOT NULL DEFAULT '{}',
+    status     TEXT NOT NULL DEFAULT 'new',
+    note       TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS feedback_new ON feedback(status, created_at DESC);
+
+-- Every MCP tool call from an outside client (app/mcp.py, 2026-12-05): which client, which tool,
+-- whether it was refused and why. Before this nothing recorded who called what, so how ChatGPT or
+-- Codex drove an episode could only be guessed. Arguments are stored trimmed (no file bytes).
+CREATE TABLE IF NOT EXISTS mcp_calls (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    TEXT NOT NULL,
+    client     TEXT,
+    tool       TEXT NOT NULL,
+    project_id TEXT,
+    args       TEXT,
+    ok         INTEGER NOT NULL,
+    error      TEXT,
+    ms         INTEGER,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS mcp_calls_when ON mcp_calls(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS vtemplates (
+    id         TEXT PRIMARY KEY,
+    user_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    data       TEXT NOT NULL,
+    shared     INTEGER NOT NULL DEFAULT 0,
+    parent     TEXT,
+    source     TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS vtemplates_user ON vtemplates(user_id, created_at DESC);
+
 -- The person's own footage for a production (app/footage.py, 2026-11-30): videos, photos and
 -- songs uploaded in pieces, each with a preview copy and what the analysis found in it.
 CREATE TABLE IF NOT EXISTS prod_media (

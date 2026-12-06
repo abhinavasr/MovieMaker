@@ -17,23 +17,66 @@
          Library. Voices and music, speech should be part of library", then "create a separate tab
          called Audio and park all of them as use cases ... instead of library") #}
       {% set here = request.url.path if request else "" %}
-      {# the Library is a production shown in the editor (/edit/<its id>): it is Library, not Video #}
-      {% set in_library = (library is defined and library) or here.startswith("/library") %}
+      {# the Library is a production shown in the editor (/edit/<its id>): it is Library, not Projects #}
+      {# 2026-12-05: /library is a real page now; Voices, music and speech count as Library #}
+      {% set in_audio = here.startswith("/audio") or here.startswith("/voices") or here.startswith("/music") or here.startswith("/speech") %}
+      {% set in_library = (library is defined and library) or here.startswith("/library") or in_audio %}
+      {# 2026-12-05: nav quick wins (the owner approved; users said "navigation is too complex"):
+         three places only -- Assistant, Projects (was "Video"), Library. Audio moved into the
+         account menu as "Voices & sounds" (-> /library?tab=sounds); Settings, Connect, admin pages and Sign out live there too. #}
       <a href="/assistant" {% if here.startswith("/assistant") or here == "/" %}aria-current="page"{% endif %}>Assistant</a>
-      <a href="/edit" {% if (here.startswith("/edit") and not in_library) or here.startswith("/podcast") or here.startswith("/studio") or here.startswith("/projects") %}aria-current="page"{% endif %}>Video</a>
+      <a href="/edit" {% if (here.startswith("/edit") and not in_library) or here.startswith("/podcast") or here.startswith("/studio") or here.startswith("/projects") %}aria-current="page"{% endif %}>Projects</a>
       <a href="/library" {% if in_library %}aria-current="page"{% endif %}>Library</a>
-      <a href="/audio" {% if here.startswith("/audio") or here.startswith("/voices") or here.startswith("/music") or here.startswith("/speech") %}aria-current="page"{% endif %}>Audio</a>
-      {% if user.is_admin %}<a href="/admin" class="muted-link">Users</a>{% endif %}
-      <a class="who" href="/settings" title="Your settings" {% if here.startswith("/settings") %}aria-current="page"{% endif %}>{{ user.username }} ⚙</a>
-      <form method="post" action="/logout"><button class="link">Sign out</button></form>
+      <button class="fb-open" id="fb-open" type="button" title="Tell us what to improve — text and screenshots">💬 Feedback</button>
+      <div class="acct" id="acct">
+        <button class="acct-btn" id="acct-btn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="acct-menu"
+          {% if here.startswith("/settings") or here.startswith("/admin") or here.startswith("/install") %}aria-current="page"{% endif %}>{{ user.username }} <span aria-hidden="true">▾</span></button>
+        <div class="acct-menu" id="acct-menu" role="menu" hidden>
+          <a role="menuitem" href="/settings" {% if here.startswith("/settings") %}aria-current="page"{% endif %}>⚙ Settings</a>
+          <a role="menuitem" href="/library?tab=sounds" {% if in_audio or (here.startswith("/library") and request and request.query_params.get("tab") == "sounds") %}aria-current="page"{% endif %}>🎙 Voices &amp; sounds</a>
+          <a role="menuitem" href="/install" {% if here.startswith("/install") %}aria-current="page"{% endif %}>🔌 Connect Claude or ChatGPT</a>
+          {% if user.is_admin %}<hr>
+          <a role="menuitem" href="/admin" {% if here == "/admin" or here.startswith("/admin/") and not here.startswith("/admin/feedback") %}aria-current="page"{% endif %}>👥 Users</a>
+          <a role="menuitem" href="/admin/feedback" {% if here.startswith("/admin/feedback") %}aria-current="page"{% endif %}>📥 Feedback inbox</a>{% endif %}
+          <hr>
+          <form method="post" action="/logout"><button class="link" role="menuitem">Sign out</button></form>
+        </div>
+      </div>
     {% endif %}
   </nav>
 </header>
+{% if user %}<script>
+/* 2026-12-05: nav quick wins -- the account menu: click/Enter opens, Escape or a click outside closes. */
+(function () {
+  var b = document.getElementById("acct-btn"), m = document.getElementById("acct-menu");
+  if (!b || !m) return;
+  function items() { return Array.prototype.slice.call(m.querySelectorAll("a, button")); }
+  function set(open, focusFirst) {
+    m.hidden = !open; b.setAttribute("aria-expanded", String(open));
+    if (open && focusFirst) { var i = items()[0]; if (i) i.focus(); }
+  }
+  b.addEventListener("click", function (e) { e.stopPropagation(); set(m.hidden, e.detail === 0); });
+  b.addEventListener("keydown", function (e) { if (e.key === "ArrowDown") { e.preventDefault(); set(true, true); } });
+  m.addEventListener("keydown", function (e) {
+    var l = items(), i = l.indexOf(document.activeElement);
+    if (e.key === "ArrowDown") { e.preventDefault(); l[(i + 1) % l.length].focus(); }
+    else if (e.key === "ArrowUp") { e.preventDefault(); l[(i - 1 + l.length) % l.length].focus(); }
+  });
+  document.addEventListener("click", function (e) { if (!m.hidden && !e.target.closest("#acct")) set(false); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Escape") return;
+    if (!m.hidden) { set(false); b.focus(); return; }
+    var t = document.getElementById("sitetop");
+    if (t && t.classList.contains("open")) { t.classList.remove("open"); var mb = t.querySelector(".menu-btn"); if (mb) { mb.setAttribute("aria-expanded", "false"); mb.focus(); } }
+  });
+})();
+</script>{% endif %}
 {% if user %}<div class="retention-note" id="retnote" role="note"><span>⏳ {{ keep_a_copy() }}</span><button type="button" aria-label="Dismiss" onclick="try{localStorage.setItem('retnote-hidden','1')}catch(e){};this.parentNode.remove();dispatchEvent(new Event('resize'))">✕</button></div>
 <script>try{if(localStorage.getItem('retnote-hidden')){var n=document.getElementById('retnote');n&&n.remove();}}catch(e){}</script>{% endif %}
 <main>{% block body %}{% endblock %}</main>
 <footer>Generated on a local GPU · pictures and video via WIS, speech with Qwen3-TTS, music with ACE-Step 1.5</footer>
 {% if user and batiyao_on() %}<script>window.BATIYAO_ON=true</script><script src="/static/batiyao-share.js?v={{ asset_v }}" defer></script>{% endif %}
+{% if user %}<script src="/static/feedback.js?v={{ asset_v }}" defer></script>{% endif %}
 {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -23,7 +23,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                PlainTextResponse, RedirectResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from app import (agent, agentfiles, auth, batiyao, editor, db, footage, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
+from app import (agent, agentfiles, auth, batiyao, editor, db, feedback, footage, library, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
                  voices, wis)
 from app.config import cfg
 
@@ -56,6 +56,9 @@ async def lifespan(app: FastAPI):
     gpuqueue.register("voice_jobs", voices.run)
     gpu_task = asyncio.create_task(gpuqueue.worker())
     asyncio.create_task(_reap_loop())
+    asyncio.create_task(images.sweep_loop())   # finished pictures nobody asked about (2026-12-05)
+    from app import crew as _crew
+    _crew.resume_all()                          # crews that were running before a restart (2026-12-05)
     agent_tasks = [asyncio.create_task(editor.pending_loop()), asyncio.create_task(footage.worker())]
     if cfg.AGENT_WORKER:
         agent_tasks += [asyncio.create_task(agent.worker()), asyncio.create_task(agent.monitor()),
@@ -131,6 +134,8 @@ app.include_router(editor.router)
 app.include_router(batiyao.router)
 app.include_router(podcast.router)
 app.include_router(footage.router)
+app.include_router(feedback.router)
+app.include_router(library.router)
 
 
 async def _reap_loop() -> None:
@@ -237,8 +242,17 @@ async def editor_list(request: Request):
     user = _user(request)
     prods = [{"id": p["id"], "title": p["title"], "status": p["status"],
               "updated": _iso(p["updated_at"]), "thumb": editor.first_picture(p["id"]),
-              "shots": db.one("SELECT COUNT(*) AS n FROM shots WHERE project_id=?", (p["id"],))["n"]}
+              "shots": db.one("SELECT COUNT(*) AS n FROM shots WHERE project_id=?", (p["id"],))["n"],
+              # 2026-12-05: nav quick wins -- one grid with filter chips (Films/Podcasts/Cuts)
+              "kind": {"podcast": "podcast", "footage": "cut"}.get(
+                  db.params_of(p).get("format") or "", "film")}
              for p in editor.productions_of(user)]
+    # The older single-clip projects, shown inline under "Older clips" (was a footer link to /studio).
+    old_clips = [{"id": p["id"], "title": p["title"], "status": p["status"],
+                  "updated": _iso(p["updated_at"])}
+                 for p in db.query("SELECT id, title, status, updated_at FROM projects WHERE "
+                                   "user_id=? AND mode='single' ORDER BY updated_at DESC LIMIT 60",
+                                   (user.id,))]
     lib = editor.library_project(user, create=False)
     others = [p for p in db.query("SELECT id, title, updated_at FROM projects WHERE user_id=? AND "
                                   "mode='storyboard' ORDER BY updated_at DESC LIMIT 30", (user.id,))
@@ -252,17 +266,12 @@ async def editor_list(request: Request):
             hosts.append(r["name"])
     return templates.TemplateResponse("editor_list.html", {
         "request": request, "user": user, "productions": prods, "others": others,
+        "old_clips": old_clips,
         "formats": formats.for_form(), "lib_hosts": hosts[:12]})
 
 
-@app.get("/library", response_class=HTMLResponse)
-async def library_page(request: Request):
-    """The person's Library: their characters, places, props, styles and voices for every
-    project, edited with the editor's own tools (library mode)."""
-    user = auth.current_user(request)
-    if user is None:
-        return RedirectResponse("/login?next=/library", status_code=303)
-    return RedirectResponse(f"/edit/{editor.library_project(user)}", status_code=303)
+# /library is a real page since 2026-12-05 (app/library.py); the cast is still edited in the
+# editor's library mode at /library/cast.
 
 
 @app.get("/edit/{project_id}", response_class=HTMLResponse)
@@ -293,7 +302,8 @@ async def login_form(request: Request, error: str = ""):
            "batiyao": "Batiyao sign-in did not complete; try again.",
            "disabled": "This account is disabled or has expired."}.get(error, error)
     return templates.TemplateResponse("login.html", {"request": request, "error": msg,
-                                                     "next": request.query_params.get("next", "")})
+                                                     "next": request.query_params.get("next", ""),
+                                                     "base": service.base_url(request)})
 
 
 @app.post("/login")
@@ -305,7 +315,8 @@ async def login(request: Request, username: str = Form(...), password: str = For
         return templates.TemplateResponse(
             "login.html",
             {"request": request,
-             "error": "That username and password did not work, or the account has expired."},
+             "error": "That username and password did not work, or the account has expired.",
+             "base": service.base_url(request)},
             status_code=401)
     token = auth.start_session(user.id)
     target = "/assistant"     # 2026-11-27, the person: "default after login should be assistant"

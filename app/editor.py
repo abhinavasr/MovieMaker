@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import json
 import logging
 import math
@@ -1023,7 +1024,7 @@ async def add_dialogue(project, user: auth.User, ref_id: str | None, text: str, 
 
 async def _speak(user: auth.User, ref, text: str, instruct: str = "",
                  language: str | None = None, speaker: str | None = None,
-                 beats: list | None = None) -> str:
+                 beats: list | None = None, retake: bool = False) -> str:
     """Voice one line in a character's voice: their sample cloned, their preset, or a
     Hindi-only preset cloned from its own clip for other languages. Returns the speech id."""
     reference = Path(ref["voice_path"]).read_bytes() if ref and ref["voice_path"] and \
@@ -1047,10 +1048,15 @@ async def _speak(user: auth.User, ref, text: str, instruct: str = "",
     # The line's direction goes with it for every voice (2026-11-30: it was dropped for cloned
     # voices -- 90 of 109 lines -- and the roast came out robotic). A directed clone runs on
     # VoxCPM2, which keeps the voice and follows the direction (speech.uses_voxcpm).
+    # One seed per character (2026-12-05): a random seed per line made the same voice come back
+    # differently from line to line. A retake (the line voiced again) gets a fresh seed, or it
+    # would come back identical; the engine's pitch-band check still guards it.
+    seed = int(hashlib.sha1(ref["id"].encode()).hexdigest()[:8], 16) % (2 ** 31 - 1000) \
+        if ref is not None and reference and not retake else None
     ids = await speech.create(user, text, speaker=None if reference else voice,
                               language=language, instruct=instruct or None,
                               reference=reference, reference_text=reference_text,
-                              beats=beats or None)
+                              beats=beats or None, seed=seed)
     return ids[0]
 
 
@@ -1132,7 +1138,8 @@ async def voice_script(project, user: auth.User, clip_id: str) -> None:
             db.run("UPDATE prod_refs SET voice_auto=1 WHERE id=?", (ref["id"],))
         return
     sid = await _speak(user, ref, c["text"], c["instruct"] or "",
-                       beats=_jl(c["beats"], []) if "beats" in c.keys() else None)
+                       beats=_jl(c["beats"], []) if "beats" in c.keys() else None,
+                       retake=bool(c["source_id"]))
     db.run("UPDATE prod_clips SET source_id=?, status='pending', duration_s=NULL, auto=0, error=NULL, "
            "updated_at=? WHERE id=?", (sid, db.now(), clip_id))
     _touch(project["id"])
@@ -1732,7 +1739,7 @@ PLACE_VIEWS = {"wide": "a very wide establishing view of the whole place from mu
 # FLUX klein copied the main picture's framing for places (four near-identical "views");
 # Qwen-Image with the same source gave real new camera positions of the same place
 # (measured 2026-11-24 on a meadow: aerial, reverse, detail all distinct and consistent).
-PLACE_VIEW_MODEL = "qwen-image-2.1"
+PLACE_VIEW_MODEL = "minimax-h3-image"   # 2026-12-05: was qwen-image-2.1
 # A place is drawn empty; the characters are added in each shot. Said positively (image models
 # often draw what a "no ..." names) plus a negative prompt where the model takes one.
 EMPTY_PLACE = ("The place is empty and unoccupied, like a location photo taken before anyone "
@@ -2135,7 +2142,19 @@ async def picture_options(project, user: auth.User, shot_id: str, prompt: str = 
     chosen = model or default_image_model(pid)
     people = shotpics.visible_chars(pid, shot, plan, text)
     master = setup_master(pid, shot, plan, text) if people else None
-    if people and (not chosen or chosen == shotpics.IDENTITY_MODEL):
+    # Only a shot's first drawing: a redraw after the judge turned a picture down (`alt`) goes to
+    # the reference-led model, which keeps the characters' looks.
+    busy = not chosen and not alt and (plan or {}).get("model") == "busy" and not master
+    if busy:
+        # The planner judged it a busy scene (crowd, market, many subjects): Nemotron composes
+        # those best but sees no reference picture, so it gets the plan's full description.
+        # If it loses a character's look, the judge's redraw goes to H3 (OPTION_MODELS).
+        log.info("picture for %s on %s: %s", shot_id, shotpics.BUSY_MODEL,
+                 (plan or {}).get("model_why") or "busy scene")
+        sources, who = [], ""
+        models = [shotpics.BUSY_MODEL] * count
+        steps = None
+    elif people and (not chosen or chosen == shotpics.IDENTITY_MODEL):
         # People in the frame: the identity model, from each person's cast card (face close-up +
         # whole look). A later shot of a camera set-up already drawn is made FROM that master
         # frame, so room, camera and faces stay the same shot to shot (2026-11-26).
@@ -2288,7 +2307,7 @@ def default_image_model(pid: str) -> str | None:
 # An edit sends the CURRENT picture to an instruction editor (Qwen-Image-Edit by default) with
 # what to change; everything else is asked to stay as it is. The results are options to pick.
 
-EDIT_MODEL = "qwen-image-edit-2511"
+EDIT_MODEL = "minimax-h3-image"   # 2026-12-05: was qwen-image-edit-2511
 EDIT_KEEP = (" Keep everything else exactly as it is: the same people, faces, hair, clothes, "
              "pose, framing, background, light and style. Change only what is asked.")
 
@@ -2302,8 +2321,21 @@ def _edit_size(path: Path) -> tuple[int, int]:
     return max(256, int(w * k) // 16 * 16), max(256, int(h * k) // 16 * 16)
 
 
+def shot_cards(user: auth.User, pid: str, shot) -> list[tuple[str, bytes, str]]:
+    """The cast cards of everyone visible in a shot: (file name, bytes, character name)."""
+    from app import shotpics
+    plan = shotpics.cached(pid, shot) or {}
+    out = []
+    for r in shotpics.visible_chars(pid, shot, plan, plan.get("prompt") or shot["prompt"] or ""):
+        c = shotpics.cast_card(user, r)
+        if c:
+            out.append((c[0], c[1], r["name"]))
+    return out[:5]
+
+
 async def edit_picture(user: auth.User, source: Path, instruction: str, count: int = 2,
-                       model: str | None = None) -> list[str]:
+                       model: str | None = None,
+                       refs: list[tuple[str, bytes, str]] | None = None) -> list[str]:
     instruction = " ".join((instruction or "").split())
     if not instruction:
         raise HTTPException(400, "say what should change in the picture")
@@ -2312,6 +2344,14 @@ async def edit_picture(user: auth.User, source: Path, instruction: str, count: i
     w, h = _edit_size(Path(source))
     src = [("current.png", Path(source).read_bytes())]
     text = (instruction.rstrip(".") + "." + EDIT_KEEP)[:1900]
+    if refs:
+        # The characters' cards go with every fix (2026-12-05, EP04 shot 09: a fix to the turtle's
+        # shell, sent with the picture alone, repainted both geese as generic ducks -- H3 redraws
+        # the whole frame when it edits).
+        src += [(n, b) for n, b, _who in refs]
+        text = ("Picture 1 is the picture to edit. " +
+                " ".join(f"Picture {i + 2} is {who}'s reference card." for i, (_n, _b, who) in enumerate(refs)) +
+                " Every character must stay exactly like their card. " + text)[:1900]
     import random
     return [await images.create(user, text, src, width=w, height=h, model=model or EDIT_MODEL,
                                 seed=random.randrange(2 ** 31))
@@ -2595,6 +2635,34 @@ def prepare_render(project, user: auth.User, shot_ids: list[str] | None,
                 if r is not None and _ref_ready(r) != "ready":
                     refs_needed.add(sid)
                     break
+    # The crew (app/crew.py, 2026-12-05) draws, checks and fixes the scene pictures once the cast
+    # is ready -- every character's picture drawn and their look chosen. Until then the usual
+    # path below draws the references and waits for the person's choice.
+    # Only the CHARACTERS gate it (2026-12-06: a place still drawing its extra views and a voice-only
+    # narrator kept the crew from starting); the crew uses a place's main picture when it has one.
+    # Podcasts keep their own pictures: one two-shot master per camera set-up with the hosts'
+    # close-ups cut from it (the crew draws each shot on its own and would lose that).
+    # Every format (2026-12-06): only the shots the crew draws go to it (crew_draws); charts,
+    # footage, remakes and the fixed cameras' shared or cut frames stay on the usual path below,
+    # which waits for the crew's master frame where it needs one.
+    crew_ids = [sid for sid in want if sid in by_id and crew_draws(pid, by_id[sid], shots)] \
+        if step == "pictures" and not is_library(project) else []
+    crew_later: list = []
+    if crew_ids:
+        ids = {rid for sid in crew_ids for rid in _shot_ref_ids(by_id[sid])}
+        chars = [r for r in (db.one("SELECT * FROM prod_refs WHERE id=?", (i,)) for i in ids)
+                 if r is not None and r["kind"] == "character"]
+        if all(_ref_ready(r) == "ready" for r in chars) and not unchosen(pid, [r["id"] for r in chars]):
+            from app import crew, service as _svc
+            order = [x["id"] for x in _svc.shots_of(pid)]
+            targets = [sid for sid in crew_ids if shot_ids or not by_id[sid]["asset_id"]]
+            nums = [order.index(sid) + 1 for sid in targets if sid in order]
+            if nums:
+                crew.start(pid, user.id, nums)
+            crew_later = targets
+            want = [sid for sid in want if sid not in crew_ids]
+            # The rest of the cast is ready too: their shots' references are not drawn again.
+            refs_needed -= set(crew_ids)
     for sid in want:
         s = by_id.get(sid)
         if s is None:
@@ -2635,7 +2703,7 @@ def prepare_render(project, user: auth.User, shot_ids: list[str] | None,
             batch["total"] = int(batch.get("total") or 0) + len(new)
             params["_draw_batch"] = batch
         db.set_params(pid, params)
-    return [], later
+    return [], crew_later + [sid for sid in later if sid not in crew_later]
 
 
 SECONDS_PER_PICTURE = 25          # measured on the 4090: ~10-30 s per klein / Qwen picture
@@ -2719,6 +2787,28 @@ def _agent_shot_extras(pid: str, s) -> str:
     if s["make"] == "restyle":
         out.append(f"change='{(o.get('change') or '')[:160]}'")
     return (" ".join(out) + " ") if out else ""
+
+
+def crew_draws(pid: str, shot, shots: list | None = None) -> bool:
+    """Whether the picture crew (app/crew.py) draws this shot's picture, in EVERY format
+    (2026-12-06, the person: "All of these should be using the new stuff").
+    Not: shots whose video does not start from a drawn picture (charts, own footage/photos,
+    recast/restyle, motion from a performer's picture -- needs_picture), a continuous shot, and
+    fixed cameras' other shots (a podcast's later two-shots reuse the master frame; a host's
+    close-up is cut out of it) -- the crew draws each camera's FIRST frame and the usual code
+    shares or cuts it."""
+    if not cfg.CREW_PICTURES or shot["start_from"] == "prev_last" or not needs_picture(pid, shot):
+        return False
+    cam = _jl(shot["opts"], {}).get("camera")
+    if not cam:
+        return True
+    shots = shots if shots is not None else ordered_shots(pid)
+    first = next((x for x in shots if _jl(x["opts"], {}).get("camera") == cam), None)
+    if first is None or first["id"] != shot["id"]:
+        return False
+    if cam == "2S" or cam in drawn_closeups(pid):
+        return True
+    return not any(_jl(x["opts"], {}).get("camera") == "2S" for x in shots)   # nothing to cut from
 
 
 def needs_picture(pid: str, shot) -> bool:
@@ -2813,6 +2903,7 @@ async def _run_auto_shots() -> None:
         started = db.now()
         made: list[str] = []
         keep, to_render = [], {}
+        to_crew: dict[str, list] = {}
         checked: set = set()
         drawing: set = set()
         if cfg.PROMPT_POLISH:
@@ -2828,8 +2919,9 @@ async def _run_auto_shots() -> None:
             need = [j["shot"] for j in jobs if (row := db.one(
                 "SELECT asset_id, make, start_from, opts FROM shots WHERE id=?", (j["shot"],)))
                 and not row["asset_id"] and row["make"] not in REMAKE_MAKES
-                and row["start_from"] != "prev_last"]
-            # Fixed cameras: only each camera's first two-shot is drawn (the rest reuse it or are
+                and row["start_from"] != "prev_last"
+                and not (not is_library(project) and crew_draws(pid, db.one("SELECT * FROM shots WHERE id=?", (j["shot"],))))]
+            # (the crew plans its own shots.) Fixed cameras: only each camera's first two-shot is drawn (the rest reuse it or are
             # cut from it), so only that one needs a picture plan -- planning all 23 shots of a
             # podcast took the 27B ~minutes for pictures that are never drawn (2026-11-27).
             seen_cam: set = set()
@@ -2928,6 +3020,12 @@ async def _run_auto_shots() -> None:
                         keep.append(j)
                         continue
                     j["stage"] = "render"
+                elif j["stage"] == "picture" and not j.get("images") and not is_library(proj) \
+                        and crew_draws(pid, shot):
+                    # Cast drawn and chosen: the picture crew takes the shot from here (every
+                    # format, 2026-12-06) -- one crew run per pass for all of them.
+                    to_crew.setdefault(j["user"], []).append(shot["id"])
+                    continue
                 elif j["stage"] == "picture" and not j.get("images"):
                     key = setup_key(pid, shot, _sp.cached(pid, shot), shot["prompt"] or "")
                     if first_of.get(key) not in (None, shot["id"]) and \
@@ -2976,7 +3074,8 @@ async def _run_auto_shots() -> None:
                                 and score >= shotpics.FIXABLE_SCORE:
                             j["fixed"] = 1
                             path = db.one("SELECT path FROM images WHERE id=?", (best,))["path"]
-                            more = await edit_picture(user, Path(path), fix, 1, shotpics.IDENTITY_MODEL)
+                            more = await edit_picture(user, Path(path), fix, 1, shotpics.IDENTITY_MODEL,
+                                                      refs=shot_cards(user, pid, shot))
                             await own_pictures(pid, f"shot:{shot['id']}:options", more)
                             made += more
                             j["images"] = j["images"] + more
@@ -2986,7 +3085,14 @@ async def _run_auto_shots() -> None:
                             # Past saving: ONE more, with the other model where there is a choice,
                             # and the better of the two is kept.
                             j["retried"] = 1
-                            more = await picture_options(proj, user, shot["id"], "", 1, check=False, alt=1)
+                            # Told what failed: the plan's own picture, plus "make sure" the checks
+                            # it missed (2026-12-05).
+                            _plan = _sp.cached(pid, shot) or {}
+                            _miss = [f.replace("MUST: ", "").split(" -- seen:")[0]
+                                     for f in (res.get("fails") or {}).get(best, []) if f.startswith("MUST")]
+                            _txt = ((_plan.get("prompt") or "") + (" Make sure: " + "; ".join(_miss) if _miss else ""))[:1900] \
+                                if _plan.get("prompt") else ""
+                            more = await picture_options(proj, user, shot["id"], _txt, 1, check=False, alt=1)
                             made += more
                             j["images"] = j["images"] + more
                             j.setdefault("review", []).append(f"redrawing ({score:.0f}/10): "
@@ -2995,6 +3101,17 @@ async def _run_auto_shots() -> None:
                             set_picture(proj, user, shot["id"], best)
                             log.info("picture for %s: %s%s", shot["id"], best,
                                      f" ({res['scores'][best]:.0f}/10)" if res else "")
+                            # Still failing after the edit and the redraw: kept, but marked, so the
+                            # person or an outside agent is asked instead of nobody knowing.
+                            _o = _jl(db.one("SELECT opts FROM shots WHERE id=?", (shot["id"],))["opts"], {})
+                            if res and score < shotpics.PASS_SCORE:
+                                _o["_needs_help"] = {"image": best, "fails": (res.get("fails") or {}).get(best, [])[:4],
+                                                     "at": db.now()}
+                                log.warning("picture for %s still fails after fix + redraw: %s", shot["id"],
+                                            _o["_needs_help"]["fails"])
+                            else:
+                                _o.pop("_needs_help", None)
+                            db.run("UPDATE shots SET opts=? WHERE id=?", (json.dumps(_o), shot["id"]))
                             j["stage"] = "render"
                 if j["stage"] == "render":
                     if j.get("until") == "picture":
@@ -3045,6 +3162,14 @@ async def _run_auto_shots() -> None:
             log.info("auto shots in %s: stopped by the person during the pass; %d picture(s) "
                      "cancelled", pid, len(made))
             continue
+        if to_crew:
+            from app import crew, service as _svc
+            order_n = [x["id"] for x in _svc.shots_of(pid)]
+            for uid, ids in to_crew.items():
+                nums = [order_n.index(i) + 1 for i in ids if i in order_n]
+                if nums:
+                    crew.start(pid, uid, nums)
+                    log.info("auto shots in %s: scenes %s handed to the picture crew", pid, nums)
         proj = db.one("SELECT * FROM projects WHERE id=?", (pid,))
         for uid, ids in to_render.items():
             if service.is_rendering(proj):
@@ -3063,6 +3188,12 @@ async def _run_auto_shots() -> None:
         seen = {j["shot"] for j in jobs}
         p2["_auto_shots"] = keep + [j for j in p2.get("_auto_shots") or [] if j.get("shot") not in seen]
         db.set_params(pid, p2)
+        if cfg.PROMPT_POLISH and not any(j.get("stage") in ("refs", "looks", "picture", None)
+                                         for j in p2["_auto_shots"]):
+            # Every picture is drawn: the studio reviews the whole sequence and fixes what it
+            # finds, once per set of pictures, before anyone else has to (app/review.py).
+            from app import review
+            review.after_pictures(pid)
 
 
 def render_shots(project, user: auth.User, shot_ids: list[str] | None = None):
@@ -5608,7 +5739,38 @@ async def _t_library(user, args, base):
 async def _t_cut_look(user, args, base):
     from app import footage
     project = _agent_project(user, args)
-    return footage.set_look(project, str(args.get("theme") or ""))
+    await footage.ensure_music_map(project["id"])
+    return footage.set_look(project, str(args.get("theme") or args.get("template") or ""), user,
+                            args.get("sfx") if "sfx" in args else None)
+
+
+async def _t_templates(user, args, base):
+    from app import footage, vtemplates
+    project = _agent_project(user, args)
+    g = footage.gallery(project["id"], user)
+    lines = lambda xs: [{"id": x["id"], "name": x["name"], "what": x["tagline"], "family": x["family"],  # noqa: E731
+                         "effects": x["chips"], "in_use": x["in_use"]} for x in xs]
+    return {"current": g["current"], "sound_effects_on": g["sfx"],
+            "builtin": [{"group": grp["name"], "templates": lines(grp["items"])} for grp in g["groups"]],
+            "mine": lines(g["mine"])[:20], "shared": lines(g["shared"])[:20],
+            "note": "set_cut_look applies one (CPU only, seconds). design_template writes new ones with you "
+                    "(about a minute). The person can preview any template on their own cut in the Templates "
+                    "gallery before choosing."}
+
+
+async def _t_design_template(user, args, base):
+    from app import footage
+    project = _agent_project(user, args)
+    job = footage.start_design(project, user, str(args.get("vibe") or ""), str(args.get("trend") or ""),
+                               args.get("base_template"), int(args.get("count") or 3))
+    for _ in range(90):                     # wait up to ~3 minutes in the turn
+        await asyncio.sleep(2)
+        j = footage._designs.get(job["job"]) or {}
+        if j.get("status") != "designing":
+            return {k: j.get(k) for k in ("status", "made", "error")} | {
+                "note": "new templates are in the person's gallery under 'Made for you'; apply one with "
+                        "set_cut_look template=<id> if they want it, or let them preview first"}
+    return {"status": "designing", "job": job["job"], "note": "still designing; it will appear in the gallery"}
 
 
 async def _t_swap_footage(user, args, base):
@@ -5691,13 +5853,28 @@ AGENT_TOOLS = {
                        "watched), songs (studio-written or uploaded) and studio-rendered clips. OFFER these when "
                        "they fit -- a song they used before, the same trip's clips -- and import only what the "
                        "person chooses (saves upload, watching and music-writing time)."},
+    "list_templates": {
+        "handler": _t_templates, "light": True,
+        "schema": {"type": "object", "required": ["project_id"], "properties": {**_PID}},
+        "description": "The templates for a footage cut (built-in, the person's own, shared): what each does "
+                       "(effects like flash, zoom punch, glitch, zap, speed ramps; colour; text) and which is in use."},
     "set_cut_look": {
         "handler": _t_cut_look, "light": True,
         "schema": {"type": "object", "required": ["project_id", "theme"], "properties": {
-            **_PID, "theme": {"type": "string", "enum": ["natural", "energetic", "cinematic", "nostalgic", "dreamy",
-                                                         "chill", "fun", "clean", "adventure", "fresh"]}}},
-        "description": "Change the look of a finished footage cut (colour, fonts, transitions, opening and "
-                       "ending) without re-cutting: same moments, same music, shots re-rendered on the CPU."},
+            **_PID, "theme": {"type": "string", "description": "a template id from list_templates (e.g. velocity, "
+                                                               "glitch_drop, cinematic, photo_dump, or vt_... )"},
+            "sfx": {"type": "boolean", "description": "sound effects (whoosh, hits) on or off"}}},
+        "description": "Put a TEMPLATE on a finished footage cut without re-cutting: same moments and music; the "
+                       "template's colour, effects, transitions, text style and sound effects; CPU only, seconds."},
+    "design_template": {
+        "handler": _t_design_template,
+        "schema": {"type": "object", "required": ["project_id"], "properties": {
+            **_PID, "vibe": {"type": "string", "description": "what the person wants, in their words"},
+            "trend": {"type": "string", "description": "a trend the person describes or pastes (style only, never a song)"},
+            "base_template": {"type": "string", "description": "a template id to change instead of new ones"},
+            "count": {"type": "integer", "description": "1-4, default 3"}}},
+        "description": "Design NEW templates for this cut with the thinking model (unique ones, from a vibe or a "
+                       "trend, or a change to an existing template). They land in the person's gallery to preview."},
     "swap_footage": {
         "handler": _t_swap_footage, "light": True,
         "schema": {"type": "object", "required": ["project_id", "shot_id"], "properties": {

@@ -19,7 +19,7 @@
   <h2>Thinking model</h2>
   <p class="muted">The model that plans your productions, writes podcasts, reviews pictures and answers in the assistant.</p>
   <div class="st-themes" role="radiogroup" aria-label="Thinking model">
-    {% for key, label, note in [("27b", "⚡ Qwen 27B", "The default. About twice as fast; good answers."),
+    {% for key, label, note in [("27b", "⚡ Qwen4 35B", "The default. Faster, sees pictures, 128k-token memory; good answers."),
                                 ("flash", "🧠 Qwen3.8-Flash-Next", "Stronger answers and a much longer memory, but slower — a podcast takes noticeably longer.")] %}
     <label class="st-theme"><input type="radio" name="planner" value="{{ key }}" {% if planner == key %}checked{% endif %}>
       <span><b>{{ label }}</b><small class="muted">{{ note }}</small></span></label>

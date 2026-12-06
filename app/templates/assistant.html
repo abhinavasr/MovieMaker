@@ -54,7 +54,7 @@
         <form class="ws-box" id="say">
           <div class="ws-slash" id="slash" hidden></div>
           <button class="ws-btn ghost ws-icon" id="attach" type="button" title="Attach files (or drop / paste them)" aria-label="Attach files">📎</button>
-          <button class="ws-btn ghost ws-icon" id="lib" type="button" title="Add from your library" aria-label="Add from your library">🗂</button>
+          <button class="ws-btn ghost ws-icon" id="lib" type="button" title="Recent work: your pictures, videos, speech and songs" aria-label="Recent work">🗂</button>
           <textarea id="text" rows="1" placeholder="Ask for anything, or give feedback on what I made…  (/ for commands)" aria-label="Message"></textarea>
           <button class="ws-btn primary ws-icon" type="submit" id="send" aria-label="Send">➤</button>
           <input type="file" id="file" multiple hidden accept="{{ accept }}">
@@ -82,7 +82,7 @@
       <div class="ws-empty-s" id="made-empty">Pictures, clips, speech and songs from this conversation appear here.</div>
     </div>
     <div class="ws-sec">
-      <h3>From your library <span class="c"><button class="ws-btn sm" id="lib2" type="button">＋ Pin</button></span></h3>
+      <h3>From your recent work <span class="c"><button class="ws-btn sm" id="lib2" type="button">＋ Pin</button></span></h3>
       <div class="ws-list" id="pins"></div>
       <div class="ws-empty-s" id="pins-empty">Pin earlier pictures, videos, speech or songs so I can use them.</div>
     </div>
@@ -98,7 +98,7 @@
 
 <div class="ws-modal" id="libmodal" hidden>
   <div class="ws-sheet" role="dialog" aria-modal="true" aria-labelledby="lib-h">
-    <header><h2 id="lib-h">Add from your library</h2><button class="ws-btn ghost ws-icon" id="lib-x" type="button" aria-label="Close">✕</button></header>
+    <header><h2 id="lib-h">Recent work</h2><button class="ws-btn ghost ws-icon" id="lib-x" type="button" aria-label="Close">✕</button></header>
     <div class="ws-tabs" id="lib-tabs">
       <button type="button" data-t="images" class="on">Pictures</button><button type="button" data-t="videos">Videos</button>
       <button type="button" data-t="speech">Speech</button><button type="button" data-t="music">Songs</button>

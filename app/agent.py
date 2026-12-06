@@ -606,7 +606,7 @@ async def _unload(model: str) -> None:
 # Flash-Next (--n-cpu-moe 36, 64k context, vision): ~21.5 GB on the card.
 PLANNER_VRAM_MB = 21500
 
-PRODUCTION_ABOUT = ("Story Studio makes films on one local GPU: pictures (FLUX.2 klein, Qwen-Image), "
+PRODUCTION_ABOUT = ("Story Studio makes films on one local GPU: pictures (MiniMax H3-Image; Qwen-Image only when the person asks for it), "
                     "video clips per shot (the model of each shot's use case), voices (Qwen3-TTS; "
                     "VoxCPM2 for Burmese and Hindi voices), music and ambience (ACE-Step). Work "
                     "only through the production tools below; files are kept 90 days. A request "
@@ -905,7 +905,8 @@ Rules:
 - CHOOSE THE MODEL FOR EVERY ACTION (the person, 2026-11-28: "always ask the planner to evaluate
   and choose between models for an action"): before each picture, video or voice step, judge
   which model fits THIS action from the tool's model notes and pass it, with the reason in
-  `why` ("qwen-image-2.1: keeps his face while changing only the hair"). After editing a real
+  `why`. Pictures: MiniMax H3-Image for everything (it keeps a person's identity from
+  references); a qwen-image model ONLY when the person explicitly asks for Qwen. After editing a real
   person's photo, LOOK at the result next to the original: if the face, skin or glasses
   changed, redo it with a better-suited model on your own -- the person should not have to
   point it out.

@@ -678,7 +678,8 @@ body:has(.ed) footer, body:has(.ed) .retention-note { display: none; }
 .el-lang { display: flex; gap: 8px; align-items: center; font-size: .86rem; color: var(--muted); }
 .el-lang select { font: inherit; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
 .el-go .ed-btn { margin-left: auto; }
-.ed-podcast { text-decoration: none; color: var(--ink); }
+.ed-podcast { text-decoration: none; color: var(--ink); flex: 0 1 auto; min-width: 0; overflow: hidden; }
+.ed-podcast .mini { overflow: hidden; text-overflow: ellipsis; }  /* a long status must not push Export off screen (2026-12-04) */
 .ed-podcast:hover { border-color: var(--gold); }
 
 /* ---- your footage (2026-11-30): upload, what the studio found, make the cut */
@@ -835,3 +836,115 @@ body:has(.ed) footer, body:has(.ed) .retention-note { display: none; }
 .fo-libitem .t b { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fo-libitem .t small { color: var(--faint); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .fo-libitem:has(input:checked) { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 12%, var(--panel-2)); }
+
+/* Templates gallery (2026-12-01) */
+body.tpl-on { overflow: hidden; }
+.tpl { position: fixed; inset: 0; z-index: 60; background: color-mix(in srgb, #000 62%, transparent); display: grid; place-items: center; padding: 16px; }
+.tpl-box { width: min(1180px, 100%); height: min(860px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 16px; display: flex; flex-direction: column; overflow: hidden; }
+.tpl-loading { padding: 40px; text-align: center; color: var(--faint); }
+.tpl-box > header { display: flex; align-items: baseline; gap: 12px; padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+.tpl-box > header h2 { margin: 0; font-size: 1.1rem; white-space: nowrap; }
+.tpl-box > header .ed-note { flex: 1; }
+.tpl-x { font: inherit; background: none; border: 0; color: inherit; font-size: 1.1rem; cursor: pointer; padding: 4px 8px; border-radius: 8px; }
+.tpl-x:hover { background: var(--panel-2); }
+.tpl-body { flex: 1; display: grid; grid-template-columns: minmax(300px, 420px) 1fr; min-height: 0; }
+.tpl-stage { border-right: 1px solid var(--line); padding: 14px; display: flex; flex-direction: column; gap: 10px; overflow-y: auto; }
+.tpl-screen { position: relative; background: #000; border-radius: 12px; overflow: hidden; display: grid; place-items: center; aspect-ratio: 9 / 16; max-height: 52dvh; width: 100%; margin: 0 auto; }
+.tpl-screen video { width: 100%; height: 100%; object-fit: contain; }
+.tpl-snd { position: absolute; bottom: 10px; left: 50%; transform: translateX(-50%); white-space: nowrap; font: inherit; font-size: .74rem; border: 0; border-radius: 999px; padding: 6px 12px; background: rgba(0, 0, 0, .65); color: #fff; cursor: pointer; }
+.tpl-wait { display: flex; flex-direction: column; align-items: center; gap: 6px; color: #ddd; font-size: .82rem; padding: 20px; text-align: center; }
+.tpl-wait.warn { color: #f3b3a8; }
+.tpl-wait .bar { width: 160px; height: 4px; border-radius: 2px; background: #333; overflow: hidden; }
+.tpl-wait .bar i { display: block; height: 100%; background: var(--gold); transition: width .3s; }
+.tpl-wait .spin { width: 26px; height: 26px; border: 3px solid #444; border-top-color: var(--gold); border-radius: 50%; animation: tplspin .8s linear infinite; }
+@keyframes tplspin { to { transform: rotate(360deg); } }
+.tpl-info { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; }
+.tpl-info b { font-size: .98rem; }
+.tpl-nav { font: inherit; width: 36px; height: 36px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel-2); color: inherit; cursor: pointer; }
+.tpl-nav:disabled { opacity: .35; cursor: default; }
+.tpl-acts .ed-btn { width: 100%; justify-content: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.chips i { font-style: normal; font-size: .68rem; padding: 2px 7px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--line); color: var(--faint); }
+.use { font-style: normal; font-size: .7rem; color: var(--gold); }
+.tpl-tweak { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tpl-tweak button, .tpl-ex button { font: inherit; font-size: .74rem; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel-2); color: inherit; cursor: pointer; }
+.tpl-tweak button:hover, .tpl-ex button:hover { border-color: var(--gold); }
+.tpl-sfx { font-size: .8rem; }
+.tpl-own { display: flex; gap: 6px; flex-wrap: wrap; }
+.tpl-list { overflow-y: auto; padding: 12px 14px 20px; display: flex; flex-direction: column; gap: 6px; }
+.tpl-list h4 { margin: 10px 0 6px; font-size: .82rem; color: var(--faint); text-transform: uppercase; letter-spacing: .04em; }
+.tpl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; }
+.tpl-card { font: inherit; text-align: left; display: flex; gap: 10px; padding: 10px; border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); color: inherit; cursor: pointer; }
+.tpl-card:hover { border-color: color-mix(in srgb, var(--gold) 55%, var(--line)); }
+.tpl-card.sel { border-color: var(--gold); background: color-mix(in srgb, var(--gold) 13%, var(--panel-2)); box-shadow: 0 0 0 1px var(--gold) inset; }
+.tpl-card:focus-visible, .tpl-nav:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+.tpl-card .tx { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.tpl-card .tx b { font-size: .86rem; }
+.tpl-card .tx small { font-size: .72rem; color: var(--faint); }
+.sw { flex: none; width: 34px; height: 46px; border-radius: 7px; border: 1px solid rgba(255, 255, 255, .12); background: linear-gradient(160deg, #6d7a86, #1d2228); position: relative; }
+.sw::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: 7px; height: 4px; border-radius: 2px; background: var(--acc, #fff); }
+.sw-vivid { background: linear-gradient(160deg, #ff4f6d, #1b73ff); } .sw-teal_orange { background: linear-gradient(160deg, #f0a35e, #165e6e); }
+.sw-warm_film { background: linear-gradient(160deg, #e7c48f, #6b4a33); } .sw-soft_pastel { background: linear-gradient(160deg, #f8d9e6, #b9c9ef); }
+.sw-chill { background: linear-gradient(160deg, #a6c3c2, #57636e); } .sw-bright_pop { background: linear-gradient(160deg, #ffd23f, #ff5da2); }
+.sw-clean { background: linear-gradient(160deg, #f4f4f4, #8a96a3); } .sw-bold_sky { background: linear-gradient(160deg, #4aa3ff, #f5b74a); }
+.sw-appetising { background: linear-gradient(160deg, #ffb347, #b5491e); } .sw-bw { background: linear-gradient(160deg, #eee, #111); }
+.sw-cold { background: linear-gradient(160deg, #9fd6ff, #213a5a); } .sw-neon { background: linear-gradient(160deg, #ff4fd8, #3a1bff); }
+.sw-sepia { background: linear-gradient(160deg, #d9b98c, #4a3420); } .sw-faded { background: linear-gradient(160deg, #cfc6bd, #7c7470); }
+.tpl-design { border: 1px solid color-mix(in srgb, var(--gold) 40%, var(--line)); border-radius: 12px; padding: 10px 12px; background: color-mix(in srgb, var(--gold) 6%, var(--panel)); }
+.tpl-design summary { cursor: pointer; }
+.tpl-design textarea { width: 100%; margin-top: 8px; }
+.tpl-design .row { display: flex; gap: 10px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+.tpl-ex { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.tpl-trend { margin-top: 8px; font-size: .8rem; }
+.tpl-now { font-size: .84rem; }
+.fo-more-tpl { font: inherit; font-size: .76rem; background: none; border: 0; color: var(--gold); cursor: pointer; padding: 2px 0; align-self: flex-start; }
+.fo-more-tpl:hover { text-decoration: underline; }
+@media (max-width: 760px) {
+  .tpl { padding: 0; }
+  .tpl-box { height: 100dvh; border-radius: 0; border: 0; }
+  .tpl-box > header { flex-wrap: wrap; } .tpl-box > header .ed-note { order: 3; flex-basis: 100%; }
+  /* The preview stays pinned on top and only the cards scroll: tapping a card must show
+     YOUR video in it right away (2026-12-01: on a phone the preview scrolled out of sight). */
+  .tpl-body { display: flex; flex-direction: column; overflow: hidden; }
+  .tpl-stage { flex: none; max-height: 58dvh; border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; gap: 8px; }
+  .tpl-screen { height: 30dvh; width: auto; max-height: none; }
+  .tpl-info b { font-size: .9rem; }
+  .tpl-info .chips { display: none; }
+  .tpl-list { flex: 1; overflow-y: auto; }
+  .tpl-tweak button { padding: 3px 8px; }
+  .tpl-grid { grid-template-columns: 1fr 1fr; }
+  .tpl-card { flex-direction: column; } .sw { width: 100%; height: 22px; }
+}
+
+/* Projects page: one grid, filter chips (2026-12-05: nav quick wins) */
+.el-libhead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin: 26px 0 10px; }
+.el-libhead .el-h2 { margin: 0; }
+.el-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.el-chip { font: inherit; font-size: .84rem; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+.el-chip:hover { color: var(--ink); }
+.el-chip.on { border-color: var(--gold); color: var(--gold); background: color-mix(in srgb, var(--gold) 10%, var(--panel)); }
+.el-chip:focus-visible { outline: 2px solid var(--gold); outline-offset: 1px; }
+.el-card[hidden] { display: none; }
+.el-card-sm { display: flex; align-items: stretch; }
+.el-card-sm .el-meta { justify-content: center; min-height: 64px; }
+.el-meta b { overflow-wrap: anywhere; }
+.el-empty { margin: 8px 0 0; }
+
+/* Editor top bar (2026-12-05: nav quick wins): ONE next-step button that names the step, always
+   with its words (the icon alone said nothing), and the old Pictures / Videos actions in ⋯ */
+.ed-topr .ed-next { max-width: 240px; min-width: 0; }
+.ed-next .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ed-next.done, .ed-next.done:disabled { opacity: 1; cursor: default; background: transparent; border-color: transparent; color: var(--ok); font-weight: 600; }
+.ed-more-menu .ed-menu-act { justify-content: flex-start; gap: 6px; }
+.ed-library #next-step { display: none !important; }
+@media (max-width: 1060px) { .ed-topr .ed-next { max-width: 200px; } }
+@media (max-width: 780px) {
+  .ed-topr { min-width: 0; flex: 1 1 auto; justify-content: flex-end; }
+  .ed-topr .ed-next { max-width: none; flex: 0 1 auto; }
+  /* one view button alone switches nothing: hide the row unless Footage is offered */
+  .ed-views:not(:has([data-view="footage"]:not([hidden]))) { display: none; }
+}
+@media (max-width: 780px) {
+  .ed-top .ed-title { min-width: 96px; }
+  .ed-topr .ed-next.done { display: none; }   /* Export is right there; the title needs the room */
+}

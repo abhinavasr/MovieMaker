@@ -2007,18 +2007,12 @@ def _user(request: Request) -> auth.User:
 
 @router.get("/podcast", response_class=HTMLResponse)
 async def page(request: Request):
-    from app.main import templates
     user = auth.current_user(request)
     if user is None:
         return RedirectResponse("/login?next=/podcast", status_code=303)
     # One place for every production: the New production form, Podcast picked (2026-11-27).
+    # 2026-12-05: nav quick wins -- the unreachable podcast list page (podcast.html) is gone.
     return RedirectResponse("/edit?format=podcast", status_code=303)
-    rows = db.query("SELECT * FROM podcasts WHERE user_id=? ORDER BY created_at DESC LIMIT 40",
-                    (user.id,))
-    return templates.TemplateResponse("podcast.html", {
-        "request": request, "user": user, "runs": [view(r, full=False) for r in rows],
-        "lenses": LENSES, "hosts": DEFAULT_HOSTS, "per_day": cfg.USER_PODCASTS_PER_DAY,
-        "unlimited": auth.is_unlimited(user.id)})
 
 
 @router.get("/podcast/{podcast_id}", response_class=HTMLResponse)

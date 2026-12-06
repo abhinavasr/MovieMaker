@@ -17,4 +17,35 @@
     <button class="btn primary" type="submit">Sign in</button>
   </form>
 </section>
+
+{# 2026-12-05, the owner: "publish on the login page of studio on how to share this with agents,
+   publish the URL there". The same addresses as /install, plus the skill and the agent guide. #}
+<section class="card narrow agents-card" aria-labelledby="agents-h">
+  <h2 id="agents-h">Use Story Studio from your AI agent</h2>
+  <p class="muted">Claude, ChatGPT and other agents can make films, podcasts and cuts here for you.
+    Add the studio once, sign in when the agent asks, then just ask it.</p>
+  <ol class="agents-steps">
+    <li><strong>Add the studio as a connector</strong> (MCP server) in your agent:
+      <div class="copy"><code id="u-mcp">{{ base }}/mcp</code><button class="btn tiny" type="button" data-copy="u-mcp">Copy</button></div>
+      <span class="muted">Claude: Settings → Connectors → Add custom connector. ChatGPT: Settings → Apps &amp; Connectors → Create.
+        <a href="/install">Step-by-step for Claude, ChatGPT and Claude Code →</a></span></li>
+    <li><strong>Give it the skill</strong> so it knows how to use the studio well (agents that support Agent Skills):
+      <div class="copy"><code id="u-skill">{{ base }}/skills/story-studio/SKILL.md</code><button class="btn tiny" type="button" data-copy="u-skill">Copy</button></div></li>
+    <li><strong>Or point any agent at the guide:</strong>
+      <div class="copy"><code id="u-llms">{{ base }}/llms.txt</code><button class="btn tiny" type="button" data-copy="u-llms">Copy</button></div></li>
+  </ol>
+  <p class="muted agents-tip">Tip: agents that can draw pictures should send their own character sheets and scene
+    pictures; the studio turns them into video and voices. Agents that can't draw use the studio's own picture tools.</p>
+</section>
+<script>
+document.querySelectorAll(".agents-card [data-copy]").forEach(function (b) {
+  b.addEventListener("click", function () {
+    var t = document.getElementById(b.dataset.copy).textContent;
+    (navigator.clipboard ? navigator.clipboard.writeText(t) : Promise.reject()).then(function () {
+      b.textContent = "Copied"; setTimeout(function () { b.textContent = "Copy"; }, 1500);
+    }, function () { var r = document.createRange(); r.selectNodeContents(document.getElementById(b.dataset.copy));
+      var sel = getSelection(); sel.removeAllRanges(); sel.addRange(r); });
+  });
+});
+</script>
 {% endblock %}

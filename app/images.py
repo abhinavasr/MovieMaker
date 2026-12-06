@@ -1,6 +1,6 @@
 """Pictures made on the GPU: text-to-image, and image-to-image from source pictures.
 
-The model is FLUX.2 klein through WIS `/v1/images`. Image-to-image there is
+The model is MiniMax H3-Image (since 2026-12-05; FLUX.2 klein before) through WIS `/v1/images`. Image-to-image there is
 NOT a denoise-from-the-input pass: source pictures go in as `reference_images`
 and condition the model at full weight, while the output is drawn fresh at the
 requested size. So "make the sky purple" on a photo works as an edit, and two
@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -32,32 +33,30 @@ from PIL import Image
 from app import auth, db, service, wis
 from app.config import cfg
 
+log = logging.getLogger("studio.images")
 TERMINAL = {"succeeded", "failed", "cancelled"}
 # klein chains reference latents with no fixed ceiling, but each one is a full
 # copy in the text/latent context; four is what WIS's own contract allows.
-MAX_SOURCES = 4
-# Picture models a caller may choose (added 2026-11-22). The default stays
-# cfg.IMAGE_MODEL (FLUX.2 klein). Qwen-Image-2.1 is one checkpoint that both draws
-# and edits; WIS measured ~10 s (turbo) and ~15-46 s (base) per picture.
+MAX_SOURCES = 8
+# Picture models a caller may choose. 2026-12-05, the owner: "remove flux.2 and replace with
+# h3-image ... option of Qwen 2.1 if user explicitly wants". FLUX.2 (klein/dev) is gone from the
+# studio (WIS keeps it for the wallpaper app); MiniMax H3-Image is the default for everything
+# drawn automatically; the Qwen models stay for when a person explicitly asks for Qwen.
 MODELS = {
-    "flux-2-klein-9b": "FLUX.2 klein — the default; fast, strong photographic look; best for "
-                       "pictures from text and scenery. Editing a real person's photo with it "
-                       "changes their face (2026-11-28: four hairstyles, four different men)",
-    "qwen-image-2.1-turbo": "Qwen-Image-2.1 turbo — ~10 s; strong lettering and editing; "
-                            "no negative prompt",
-    "qwen-image-2.1": "Qwen-Image-2.1 base — slower (25 steps), the most careful Qwen result; "
-                      "the best for changing one thing in a real photo of a person (hair, "
-                      "clothes, background) while keeping their face exactly (2026-11-28)",
-    # Added 2026-11-24 so the person can switch when one model draws a view wrong.
-    "qwen-image-edit-2511": "Qwen-Image-Edit 2511 — for putting people from several pictures "
-                            "into ONE new scene (the studio's shots use it with cast cards); up "
-                            "to 3 source pictures. On a single real photo it smooths the face; "
-                            "use qwen-image-2.1 for that",
-    # Not flux-2-dev: with source pictures it ran out of memory on this 24 GB card every
-    # time (2026-11-24, twice, including on a clear card).
+    "minimax-h3-image": "MiniMax H3-Image — the default for everything: text-to-image, edits and "
+                        "pictures from up to 16 references (<Picture 1>...) keeping a character's "
+                        "identity; ~15 s up to 2048x2048",
+    "nemotron-image": "Nemotron-Labs-Image — for BUSY scenes (crowds, markets, many subjects); "
+                      "text only (no source pictures), ~30 s; the studio's planner picks it per shot",
+    "qwen-image-2.1-turbo": "Qwen-Image-2.1 turbo — ONLY when the person explicitly asks for Qwen; "
+                            "~10 s",
+    "qwen-image-2.1": "Qwen-Image-2.1 base — ONLY when the person explicitly asks for Qwen; "
+                      "slower (25 steps)",
+    "qwen-image-edit-2511": "Qwen-Image-Edit 2511 — ONLY when the person explicitly asks for Qwen; "
+                            "up to 3 source pictures",
 }
-# Models that take fewer source pictures than MAX_SOURCES (WIS refuses more).
-MODEL_MAX_SOURCES = {"qwen-image-edit-2511": 3}
+# Models that take fewer (or more) source pictures than MAX_SOURCES.
+MODEL_MAX_SOURCES = {"qwen-image-edit-2511": 3, "minimax-h3-image": 8, "nemotron-image": 0}
 MAX_PROMPT = 4000
 # Close to klein's ~1 MP native buckets. WIS diffuses at its own bucket and
 # upscales to the exact size asked, so a bigger number here buys upscaler
@@ -202,6 +201,11 @@ async def create(user: auth.User, prompt: str, sources: list[tuple[str, bytes]],
     # accepted by WIS and does nothing, which is how a reference goes missing.
     # No `layer_role`: a role applies the pack reference policy and withholds
     # references on three of the four roles. Without one, they are kept.
+    if model == "minimax-h3-image" and refs:
+        # H3-Image names its references <Picture 1>, <Picture 2>... (its conditioning node's own
+        # wording); the studio's prompts say "picture 1" / "Picture 1".
+        import re as _re
+        prompt = _re.sub(r"(?<!<)\b[Pp]icture (\d+)\b(?!>)", r"<Picture \1>", prompt)
     payload = {"model": model, "prompt": prompt, "width": w, "height": h,
                "background": "opaque", "format": "png", "client_request_id": image_id}
     if refs:
@@ -276,6 +280,31 @@ async def refresh(image_id: str):
                (*fields.values(), db.now(), image_id))
     _locks.pop(image_id, None)
     return db.one("SELECT * FROM images WHERE id=?", (image_id,))
+
+
+async def sweep_loop(every: float = 60.0, min_age: float = 20.0, batch: int = 25) -> None:
+    """Collect finished pictures nobody asked about (2026-12-05).
+
+    Pictures were only refreshed when something asked (a page poll, get_image, a render).
+    When the asker went away -- an agent that moved on, a closed editor -- a picture WIS had
+    finished stayed 'queued' here for days (eight rows, up to 49 h, incl. a podcast's host
+    looks), so get_image and the editor showed it as waiting forever. Once a minute this asks
+    WIS about every unfinished one; refresh() records success, failure, or "job gone".
+    """
+    while True:
+        try:
+            rows = db.query(
+                "SELECT id FROM images WHERE status NOT IN ('succeeded','failed','cancelled') "
+                "AND wis_job_id IS NOT NULL AND created_at < ? ORDER BY created_at LIMIT ?",
+                (db.now() - min_age, batch))
+            for r in rows:
+                try:
+                    await refresh(r["id"])
+                except Exception as exc:                       # noqa: BLE001
+                    log.warning("image sweep: %s: %s", r["id"], exc)
+        except Exception as exc:                               # noqa: BLE001
+            log.warning("image sweep failed: %s", exc)
+        await asyncio.sleep(every)
 
 
 async def wait(image_id: str, seconds: float, poll: float = 2.0):

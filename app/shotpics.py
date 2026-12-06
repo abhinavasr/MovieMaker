@@ -61,7 +61,7 @@ Write `prompt` as a description of that single image, 50-110 words, present tens
 - each visible person's pose mid-action and expression at that instant;
 - the setting details that matter to the story (e.g. "on the raised concrete sidewalk beside
   the road, not on the road"), the light, the time of day;
-- the film's style (e.g. photorealistic) as given;
+- the FILM STYLE line of the brief, word for word (never a different style);
 - each visible person in EXACTLY the clothes, accessories and hair their cast entry gives (and
   what it says they wear or carry): never invent, swap or recolour an outfit between shots
   (2026-11-25: the clothes kept changing from scene to scene).
@@ -69,12 +69,26 @@ Never write camera movement, shot titles, sound, dialogue or on-screen text. Nev
 who are not in the shot. `visible`: the exact names (from the cast list) of the characters who
 can be seen in THIS frame -- only them. `place`: the name of the place it happens in, or null.
 `checks`: 3-5 short yes/no checks anyone can verify by looking at the picture (framing, who is
-present, where they are, the key setting detail, the key action). Answer with JSON only."""
+present, where they are, the key setting detail, the key action).
+`must`: the 1-5 checks without which the picture is WRONG for the story: the key action and who
+does it ("the turtle grips the middle of the stick in his mouth") PLUS every rule of this film's
+world that applies to this frame, word for word ("there is only ONE stick; the geese hold its
+two ends in their beaks"). Put them in `checks` too. Write the prompt so it obeys them.
+`model`: which picture model draws it (2026-12-05, the owner: "fallback to Nemotron for busy
+scenes"). "h3" -- the default -- draws FROM the characters' and place's reference pictures, so
+every character stays the same person. "busy" -- Nemotron -- composes crowded, many-subject
+scenes best (a market or festival crowd, a battle, a busy street, a skyline or landscape full of
+detail) but CANNOT see any reference picture: choose it only when the arrangement of many things
+matters more than any one named character's exact look (no main character in close view).
+`model_why`: one short reason. Answer with JSON only."""
 
 PLAN_SCHEMA = {"type": "object", "properties": {
     "prompt": {"type": "string"}, "visible": {"type": "array", "items": {"type": "string"}},
-    "place": {"type": ["string", "null"]}, "checks": {"type": "array", "items": {"type": "string"}}},
-    "required": ["prompt", "visible", "checks"]}
+    "place": {"type": ["string", "null"]}, "checks": {"type": "array", "items": {"type": "string"}},
+    "model": {"type": "string", "enum": ["h3", "busy"]}, "model_why": {"type": "string"},
+    "must": {"type": "array", "items": {"type": "string"}}},
+    "required": ["prompt", "visible", "checks", "must", "model", "model_why"]}
+BUSY_MODEL = "nemotron-image"      # the planner's "busy": text only, no references
 
 JUDGE_RULES = """You check pictures made for a film shot. Each picture is the shot's FIRST FRAME:
 the moment the shot starts, BEFORE its main event (an impact, a reaction, an arrival) happens --
@@ -88,6 +102,9 @@ Also check: it is ONE single photograph (a collage, split screen, panels or a re
 scores 2 at most); the right number of people; any written text (signs, screens) spelled exactly
 as the shot says, or not readable at all; and, when this camera set-up's MASTER frame is
 attached, the same room, camera position and people as the master.
+MUST checks are the story itself: for each picture list in `must_failed` every MUST check it
+fails (word for word). A picture that fails a MUST check is WRONG however good it looks.
+Judge the style against the FILM STYLE given, never against photorealism unless that is the style.
 List the checks it fails, briefly. For each picture also give `fix`: ONE short instruction that
 would repair it by editing just that part while keeping everything else (e.g. "make the neon
 sign read exactly 'Batiyao'", "give her five fingers on the raised hand"), or "" if it needs no
@@ -96,8 +113,10 @@ edit or cannot be saved by an edit (wrong person, collage). Answer with JSON onl
 JUDGE_SCHEMA = {"type": "object", "properties": {"pictures": {"type": "array", "items": {
     "type": "object", "properties": {"n": {"type": "integer"}, "score": {"type": "number"},
                                      "fails": {"type": "array", "items": {"type": "string"}},
+                                     "must_failed": {"type": "array", "items": {"type": "string"}},
                                      "fix": {"type": "string"}},
-    "required": ["n", "score"]}}, "best": {"type": "integer"}}, "required": ["pictures", "best"]}
+    "required": ["n", "score", "must_failed"]}}, "best": {"type": "integer"}},
+    "required": ["pictures", "best"]}
 
 PASS_SCORE = 6
 FIXABLE_SCORE = 4          # below this a picture is redrawn rather than edited
@@ -118,6 +137,21 @@ def _cast(pid: str, shot) -> list:
         if r:
             out.append(r)
     return out
+
+
+def production_style(pid: str) -> str:
+    """The film's look as the person chose it (2026-12-05: EP04's "Premium stylized 3D cartoon"
+    lived only in format_answers, so the planner and the judge never saw it -- the judge marked a
+    right cartoon down for "not photorealistic", taking the rules' own example as the style)."""
+    project = db.one("SELECT params_json FROM projects WHERE id=?", (pid,))
+    p = db.params_of(project) if project else {}
+    ans = p.get("format_answers") or {}
+    bits = [str(ans[k]).strip() for k in ("style", "look", "visual_style") if ans.get(k)]
+    bits += [f"{r['name']}: {(r['description'] or '').strip()[:300]}" for r in db.query(
+        "SELECT name, description FROM prod_refs WHERE project_id=? AND kind='style'", (pid,))]
+    if ans.get("genre"):
+        bits.append(f"genre {ans['genre']}")
+    return "; ".join(b for b in bits if b) or ""
 
 
 def _brief(pid: str, shot) -> str:
@@ -151,6 +185,9 @@ def _brief(pid: str, shot) -> str:
             + (f"The director's camera for it (follow it): {dp['camera']}\n"
                if (dp := _jl(shot['opts'], {}).get('dp') or {}).get('camera') else "") +
             f"Picture shape: {params.get('aspect', '9:16')}.\n"
+            + (f"FILM STYLE (every picture, exactly): {style}\n" if (style := production_style(pid)) else "") +
+            (("RULES OF THIS FILM'S WORLD (keep every one that applies to this frame):\n" +
+              "\n".join(f"- {r['rule']}" for r in rules) + "\n") if (rules := cached_rules(pid)) else "") +
             f"Cast you may use:\n{cast}")
 
 
@@ -174,6 +211,94 @@ async def _ask(messages, schema, num_predict=1500) -> dict:
     return agent._parse_json((res.get("message") or {}).get("content", "")) or {}
 
 
+RULES_SCHEMA = {"type": "object", "properties": {"rules": {"type": "array", "items": {
+    "type": "object", "properties": {"rule": {"type": "string"},
+                                     "about": {"type": "array", "items": {"type": "string"}}},
+    "required": ["rule", "about"]}}}, "required": ["rules"]}
+
+WORLD_RULES = """From this film's story, cast and scenes, write the RULES OF ITS WORLD that every
+picture showing those things must keep -- physical facts a picture model gets wrong when nobody
+says them: how many of a thing there are (ONE stick, not two), how things are held or carried and
+with what (in the beaks, in the mouth -- never "hands" for birds or animals), what each creature
+is and is not (a goose is a bird with wings and a beak, no hands, not a duck, not a person), what
+stays the same from scene to scene. 3-10 short rules, each true in EVERY picture where its
+subjects appear. `about`: the names or object words the rule is about. JSON only."""
+
+FEATURES_SCHEMA = {"type": "object", "properties": {"features": {"type": "array",
+                   "items": {"type": "string"}}}, "required": ["features"]}
+
+FEATURES_RULES = """This is a character's approved reference card. List the 3-6 VISIBLE features
+that make them recognisable and tell them apart from similar characters (build and height, the
+species and head shape, markings and their colours, face, outfit). Short concrete phrases a
+checker can look for ("black bars across the back of the head", "grey wings", "tall and slender
+neck"). JSON only."""
+
+
+def _rules_key(pid: str) -> str:
+    project = db.one("SELECT story FROM projects WHERE id=?", (pid,))
+    shots = db.query("SELECT prompt FROM shots WHERE project_id=? ORDER BY idx", (pid,))
+    raw = (project["story"] if project else "") + "|".join((x["prompt"] or "") for x in shots)
+    return hashlib.sha1(raw.encode()).hexdigest()[:16]
+
+
+def cached_rules(pid: str) -> list[dict]:
+    p = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
+    r = p.get("_rules") or {}
+    return r.get("rules", []) if r.get("key") == _rules_key(pid) else []
+
+
+async def story_rules(pid: str) -> list[dict]:
+    """The rules of the film's world, written once by the planner (the caller holds the GPU
+    turn). 2026-12-05, EP04 shot 08: two sticks and geese holding one in claws passed every
+    shot-level check, because nothing said "ONE stick, carried in the beaks"."""
+    have = cached_rules(pid)
+    if have:
+        return have
+    project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+    cast = db.query("SELECT name, kind, description FROM prod_refs WHERE project_id=? "
+                    "AND kind IN ('character','location','prop')", (pid,))
+    shots = db.query("SELECT title, prompt FROM shots WHERE project_id=? ORDER BY idx", (pid,))
+    out = await _ask([{"role": "system", "content": WORLD_RULES}, {"role": "user", "content":
+        f"Story: {(project['story'] or '')[:2000]}\nCast:\n" +
+        "\n".join(f"- {c['name']} ({c['kind']}): {(c['description'] or '')[:300]}" for c in cast) +
+        "\nScenes:\n" + "\n".join(f"- {x['title']}: {(x['prompt'] or '')[:200]}" for x in shots)}],
+        RULES_SCHEMA, num_predict=900)
+    rules = [{"rule": str(r.get("rule") or "")[:240], "about": [str(a) for a in (r.get("about") or [])][:6]}
+             for r in out.get("rules") or [] if isinstance(r, dict) and r.get("rule")][:10]
+    p = db.params_of(project)
+    p["_rules"] = {"key": _rules_key(pid), "rules": rules}
+    db.set_params(pid, p)
+    log.info("%s: story rules: %s", pid, [r["rule"] for r in rules])
+    return rules
+
+
+async def identity_features(user, pid: str, r) -> list[str]:
+    """What makes this character THEM, read once from their card (caller holds the turn)."""
+    p = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
+    feats = p.get("_features") or {}
+    have = feats.get(r["id"]) or {}
+    if have.get("image") == r["image_id"] and have.get("features"):
+        return have["features"]
+    card = cast_card(user, r)
+    if not card:
+        return []
+    from PIL import Image
+    import io
+    with Image.open(io.BytesIO(card[1])) as im:
+        im = im.convert("RGB")
+        im.thumbnail((900, 900))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=88)
+    out = await _ask([{"role": "system", "content": FEATURES_RULES}, {"role": "user", "images":
+        [base64.b64encode(buf.getvalue()).decode()], "content": f"{r['name']}: {(r['description'] or '')[:400]}"}],
+        FEATURES_SCHEMA, num_predict=300)
+    f = [str(x)[:100] for x in out.get("features") or []][:6]
+    p = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
+    p.setdefault("_features", {})[r["id"]] = {"image": r["image_id"], "features": f}
+    db.set_params(pid, p)
+    return f
+
+
 async def plan_many(pid: str, shot_ids: list[str], turn=None, since: float | None = None) -> int:
     """Plan the pictures of these shots (those not already planned), in one GPU turn."""
     from app import agent
@@ -190,6 +315,10 @@ async def plan_many(pid: str, shot_ids: list[str], turn=None, since: float | Non
     try:
         if own:
             await turn.acquire()
+        try:
+            await story_rules(pid)
+        except Exception as exc:                              # noqa: BLE001
+            log.warning("story rules for %s: %s", pid, exc)
         for s in todo:
             if since is not None:
                 from app import editor
@@ -208,7 +337,10 @@ async def plan_many(pid: str, shot_ids: list[str], turn=None, since: float | Non
             opts["_still"] = {"key": _key(pid, s), "prompt": out["prompt"].strip(),
                               "visible": [str(v) for v in out.get("visible") or []],
                               "place": out.get("place"),
-                              "checks": [str(c) for c in (out.get("checks") or [])][:5]}
+                              "checks": [str(c) for c in (out.get("checks") or [])][:5],
+                              "must": [str(c) for c in (out.get("must") or [])][:5],
+                              "model": out.get("model") if out.get("model") in ("h3", "busy") else "h3",
+                              "model_why": str(out.get("model_why") or "")[:200]}
             db.run("UPDATE shots SET opts=? WHERE id=?", (json.dumps(opts), s["id"]))
             done += 1
             await turn.renew()
@@ -362,15 +494,15 @@ def sources_for(user, pid: str, shot, plan: dict | None, prompt: str) -> tuple[l
     return srcs, ". ".join(lines) + ("." if lines else "")
 
 
-OPTION_MODELS = ["flux-2-klein-9b", "qwen-image-2.1"]
+OPTION_MODELS = ["minimax-h3-image"]          # 2026-12-05: H3-Image replaces klein/Qwen (Qwen only on request)
 
 # People shots are drawn with the model made to keep a person's identity (2026-11-26: in the
 # podcast's two-shots the outfits matched but the faces drifted in every shot; each person had
 # been given ONE source -- the full-body picture -- and klein / Qwen-Image drew a generic face).
-IDENTITY_MODEL = "qwen-image-edit-2511"
-IDENTITY_MAX_SOURCES = 3            # what Qwen-Image-Edit takes
-IDENTITY_STEPS = 20                 # a new frame (WIS default 40: 215 s; 20: ~100 s, same look)
-IDENTITY_STEPS_DERIVED = 12         # an edit of a set-up's master frame (~60 s)
+IDENTITY_MODEL = "minimax-h3-image"   # 2026-12-05: was qwen-image-edit-2511 (Qwen now only on request)
+IDENTITY_MAX_SOURCES = 6            # H3 takes up to 16; cast cards + the place
+IDENTITY_STEPS = None               # the model's own (6, distilled); 20/12 were Qwen-Image-Edit's
+IDENTITY_STEPS_DERIVED = None
 
 
 def cast_card(user, r) -> tuple[str, bytes] | None:
@@ -432,6 +564,48 @@ def expected_text(pid: str, shot, plan: dict | None) -> list[str]:
             if m.strip() and m.strip() not in found:
                 found.append(m.strip())
     return found[:4]
+
+
+VERIFY_RULES = """You verify ONE picture against a few statements. For each statement, first
+describe exactly what you SEE about it -- which body part touches what, who is where, what each
+creature actually is -- in `observed`, then decide `pass` (true/false). Be literal and strict: a
+turtle holding a stick in its hands does NOT grip it with its mouth; birds holding a stick with
+wings or feet do NOT hold it in their beaks; a winged human is NOT a goose. JSON only."""
+
+VERIFY_SCHEMA = {"type": "object", "properties": {"answers": {"type": "array", "items": {
+    "type": "object", "properties": {"check": {"type": "string"}, "observed": {"type": "string"},
+                                     "pass": {"type": "boolean"}},
+    "required": ["check", "observed", "pass"]}}}, "required": ["answers"]}
+
+
+ANOMALY = ("Nothing in the picture is wrong for this story: no duplicated object that should be one "
+           "(a second stick, a third goose), no extra or missing limbs, no hands or fingers on birds "
+           "or animals, every creature the species it should be, no stray people or text.")
+
+
+async def verify_must(path: str, must: list[str]) -> list[str]:
+    """The MUST checks a picture fails, asked ONE statement at a time with describe-then-decide
+    (2026-12-05: in one holistic look the judge gave EP04's scene 5 -- turtle holding the stick in
+    his hands, geese holding it with wings -- 9/10 and no MUST failure; asked directly, the same
+    model saw both). The caller holds the GPU turn."""
+    if not must:
+        return []
+    from PIL import Image
+    import io
+    with Image.open(path) as im:
+        im = im.convert("RGB")
+        im.thumbnail((1280, 1280))
+        buf = io.BytesIO()
+        im.save(buf, "JPEG", quality=90)
+    out = await _ask([{"role": "system", "content": VERIFY_RULES},
+                      {"role": "user", "images": [base64.b64encode(buf.getvalue()).decode()],
+                       "content": "Statements:\n" + "\n".join(f"- {c}" for c in must)}],
+                     VERIFY_SCHEMA, num_predict=700)
+    failed = []
+    for a in out.get("answers") or []:
+        if isinstance(a, dict) and a.get("pass") is False:
+            failed.append(f"{a.get('check', '')[:160]} -- seen: {str(a.get('observed', ''))[:160]}")
+    return failed
 
 
 async def judge(pid: str, shot, image_ids: list[str], turn=None) -> dict | None:
@@ -510,10 +684,35 @@ async def judge(pid: str, shot, image_ids: list[str], turn=None) -> dict | None:
         out = await _ask([{"role": "system", "content": JUDGE_RULES},
                           {"role": "user", "images": pics + cards, "content":
                            f"Shot: \"{shot['title']}\" ({shot['framing'] or 'framing not set'}). "
-                           f"The first frame should show: {(plan.get('prompt') or shot['prompt'] or '')[:500]}\nChecks:\n" +
+                           f"The first frame should show: {(plan.get('prompt') or shot['prompt'] or '')[:500]}\n" +
+                           (f"FILM STYLE: {style}\n" if (style := production_style(pid)) else "") +
+                           ("MUST checks:\n" + "\n".join(f"- {c}" for c in plan.get("must") or []) + "\n"
+                            if plan.get("must") else "") + "Checks:\n" +
                            "\n".join(f"- {c}" for c in checks) +
                            f"\n\nThere are {len(rows)} candidate pictures, numbered 1-{len(rows)} in order." + refs}],
                          JUDGE_SCHEMA, num_predict=800)
+        # The story checks, verified one by one on the two best-looking candidates.
+        verified: dict[str, list[str]] = {}
+        statements = list(plan.get("must") or [])
+        for r in visible_chars(pid, shot, plan, plan.get("prompt") or shot["prompt"] or "") if user else []:
+            try:
+                feats = await identity_features(user, pid, r)
+            except Exception as exc:                           # noqa: BLE001
+                log.warning("features of %s: %s", r["name"], exc)
+                feats = []
+            if feats:
+                statements.append(f"{r['name']} is recognisably the same character as their card: "
+                                  + "; ".join(feats))
+        statements.append(ANOMALY)
+        if statements:
+            ranked = sorted((p for p in out.get("pictures") or [] if 1 <= int(p.get("n") or 0) <= len(rows)),
+                            key=lambda p: -float(p.get("score") or 0))[:2]
+            for p in ranked:
+                r = rows[int(p["n"]) - 1]
+                try:
+                    verified[r["id"]] = await verify_must(r["path"], statements)
+                except Exception as exc:                       # noqa: BLE001
+                    log.warning("verifying %s: %s", r["id"], exc)
     except Exception as exc:                                   # noqa: BLE001
         log.warning("judging pictures for %s: %s", shot["id"], exc)
         return None
@@ -527,9 +726,34 @@ async def judge(pid: str, shot, image_ids: list[str], turn=None) -> dict | None:
             scores[rows[n - 1]["id"]] = float(p.get("score") or 0)
             fails[rows[n - 1]["id"]] = [str(f) for f in (p.get("fails") or [])][:4]
             fixes[rows[n - 1]["id"]] = " ".join(str(p.get("fix") or "").split())[:300]
+            must = [str(f) for f in (p.get("must_failed") or []) if str(f).strip()]
+            must += [m for m in verified.get(rows[n - 1]["id"], []) if m not in must]
+            if must:
+                # The story check decides, not the overall score (2026-12-05: scene 5 failed "grips
+                # the stick in his mouth" AND "the geese hold the ends" yet scored 7/10 >= 6 and was
+                # kept). Capped under PASS_SCORE so the loop fixes or redraws it.
+                fails[rows[n - 1]["id"]] = (["MUST: " + m for m in must] + fails[rows[n - 1]["id"]])[:5]
+                # The fix comes from what failed in THIS shot (2026-12-05: the judge's own fix for
+                # EP04's "Oops!" asked for "a joyful smile matching the villagers marvel beat" --
+                # another scene's moment -- and was applied).
+                fixes[rows[n - 1]["id"]] = (
+                    "Keep this moment: " + (plan.get("prompt") or shot["prompt"] or "")[:160] +
+                    " FIX: " + "; ".join(m.split(" -- seen:")[0] for m in must))[:420]
+                scores[rows[n - 1]["id"]] = min(scores[rows[n - 1]["id"]], PASS_SCORE - 1)
     if not scores:
         return None
     best = max(scores, key=scores.get)
+    # Every verdict is kept on the shot (2026-12-05), so a review shows what the judge said about
+    # the picture in place without judging it again.
+    row = db.one("SELECT opts FROM shots WHERE id=?", (shot["id"],))
+    if row is not None:
+        opts = _jl(row["opts"], {})
+        rv = opts.get("_review") or {}
+        for i in scores:
+            rv[i] = {"score": scores[i], "fails": fails.get(i, []), "fix": fixes.get(i, ""),
+                     "at": db.now()}
+        opts["_review"] = dict(sorted(rv.items(), key=lambda kv: kv[1]["at"])[-8:])
+        db.run("UPDATE shots SET opts=? WHERE id=?", (json.dumps(opts), shot["id"]))
     return {"best": best, "scores": scores, "fails": fails, "fix": fixes}
 
 

@@ -38,7 +38,7 @@ class Config:
     SINGLE_MODEL = _s("STUDIO_SINGLE_MODEL", "minimax-h3-ref2v")
     # Pictures. FLUX.2 klein does text-to-image and reference editing in one
     # model at 4 steps (~12-25 s), and takes several source pictures at once.
-    IMAGE_MODEL = _s("STUDIO_IMAGE_MODEL", "flux-2-klein-9b")
+    IMAGE_MODEL = _s("STUDIO_IMAGE_MODEL", "minimax-h3-image")   # 2026-12-05: replaces FLUX.2 klein
     # Speech. The studio's own Qwen3-TTS container (`tts` in compose): preset
     # speakers via CustomVoice, cloning via Base. Not WIS, so no WIS key bucket.
     TTS_URL = _s("STUDIO_TTS_URL", "http://tts:8097").rstrip("/")
@@ -148,6 +148,8 @@ class Config:
     REMAKE_MAX_SECONDS = 14
     # The local planner model rewrites every shot's video prompt before a render.
     PROMPT_POLISH = _s("STUDIO_PROMPT_POLISH", "1") not in ("0", "false", "off")
+    # The multi-agent picture crew (app/crew.py, 2026-12-05) instead of the single planner + judge.
+    CREW_PICTURES = _s("STUDIO_CREW_PICTURES", "1") not in ("0", "false", "off")
     LIPSYNC_MAX_SECONDS = _i("STUDIO_LIPSYNC_MAX_SECONDS", 30)   # measured: 30 s at 480x864 in 335 s
     # Per user, per rolling hour. The box has one GPU and a clip is ~2m15s of
     # it, so this is a real resource, not a formality.

@@ -229,7 +229,7 @@ MATCHES = {"style": "Copy the speaking style — accent, pace and delivery (need
 MAX_TAKES = 3
 # Measured on a distinctive-style English reference: 0.7 kept pitch, pitch
 # movement and pace closest; 0.3 flattened the delivery and rushed it.
-DEFAULT_CLONE_TEMPERATURE = 0.7
+DEFAULT_CLONE_TEMPERATURE = 0.5   # 2026-12-05: 0.7 let a cloned voice wander between lines (research: 0.3-0.5)
 
 
 async def transcribe(raw: bytes) -> dict:
@@ -623,6 +623,12 @@ async def run(row) -> None:
                 detail = None
             raise RuntimeError(detail or f"the speech service answered HTTP {resp.status_code}")
         duration = float(resp.headers.get("X-TTS-Duration-S") or 0) or None
+        if int(resp.headers.get("X-TTS-Off-Voice") or 0):
+            # Higgs tried three rounds and every take left the voice's pitch band: kept, but
+            # marked so the editor and the assistant can see it and offer a retake.
+            p["off_voice"] = int(resp.headers["X-TTS-Off-Voice"])
+            db.run("UPDATE speech SET params=? WHERE id=?", (json.dumps(p), speech_id))
+            log.warning("speech %s: %s beat(s) stayed outside the voice's range", speech_id, p["off_voice"])
         if voice == "design" and resp.headers.get("X-TTS-F0"):
             p["f0"] = float(resp.headers["X-TTS-F0"])          # checked against the brief
             db.run("UPDATE speech SET params=? WHERE id=?", (json.dumps(p), speech_id))
@@ -633,7 +639,10 @@ async def run(row) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             wav = Path(tmp) / "out.wav"
             wav.write_bytes(resp.content)
-            await _ffmpeg(["-i", str(wav), "-codec:a", "libmp3lame", "-q:a", "2", str(part)])
+            # Every line at the same loudness (2026-12-05: a podcast's lines ranged -24.5..-20.1
+            # LUFS, a 4 LU jump at every change of speaker). The mix sets the levels from here.
+            await _ffmpeg(["-i", str(wav), "-af", "loudnorm=I=-18:TP=-1.5:LRA=11",
+                           "-ar", "44100", "-codec:a", "libmp3lame", "-q:a", "2", str(part)])
         os.replace(part, path)
         heard = resp.headers.get("X-TTS-Reference-Text")
         if heard and not ref_text:

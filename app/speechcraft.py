@@ -33,10 +33,18 @@ WRITING LINES THAT ARE SPOKEN ALOUD (a voice model performs them; flat writing =
   sentences. `pause` is the silence in seconds BEFORE that beat: 0.5-0.8 before a punchline or a
   reveal, 0.2-0.4 between ordinary beats, 0 to run on. Never chop into 2-word fragments, except
   a short punchline that is its own beat ("Not Abhi.").
+- LONG TURNS: a turn of more than 3 sentences (a podcast host's argument) is given as beats of
+  1-2 sentences each, even when the feeling stays the same (reuse the same delivery, pause 0.2):
+  each beat is voiced from the character's sample, so the voice cannot wander over 25 seconds.
 - DELIVERY (the direction for a line or beat): 4-12 plain words a voice director would say,
-  describing the VOICE: emotion + intensity + pace/pitch/loudness when needed.
-  Good: "Mock outrage, loud and fast, rising pitch." "Dry and flat, low pitch, quiet."
-  "Gleeful, quick, laughing a little." "Incredulous, slower, high pitch." "Whispered, tense."
+  describing the VOICE: emotion + intensity + pace + loudness + emphasis.
+  NEVER pitch words ("rising", "high pitch", "higher", "squeaky", "shrill", "bright"): a cloned
+  voice must stay in its own range, and those words pushed a man's voice up 9-18 semitones, into
+  a woman's range, on whole turns (2026-12-05, "Should Billionaires Exist?"). Excitement and fun
+  are pace, emphasis, a laugh and pauses -- never a higher voice.
+  Good: "Mock outrage, loud and fast." "Dry and flat, quiet, slow." "Gleeful, quick, laughing a
+  little." "Incredulous, slower, stressing each word." "Whispered, tense." "Amused, brisk,
+  leaning on the last word."
   Bad: comedy-craft or story words the voice cannot act ("punch on X", "callback", "building to
   the bit", "back to normal voice", "setting up the joke"), names, age, gender, accent (those
   belong to the character's voice, not the line). Leave it empty for a neutral line; reuse the

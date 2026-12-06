@@ -177,8 +177,18 @@ def auto_theme(kind: str, brief: str, pace: str | None) -> str:
 
 
 def theme_of(settings: dict) -> dict:
+    """The caption/colour side of a cut's look: its template (app/vtemplates.py, 2026-12-01) when
+    it has one, else one of the original looks."""
+    from app import vtemplates
+    td = (settings or {}).get("template")
+    if isinstance(td, dict):
+        return vtemplates.theme_dict(td)
     key = (settings or {}).get("theme") or "natural"
-    return {"key": key, **THEMES.get(key, THEMES["natural"])}
+    if key in THEMES:
+        return {"key": key, **THEMES[key]}
+    if key in vtemplates.BUILTIN:
+        return vtemplates.theme_dict(vtemplates.BUILTIN[key])
+    return {"key": "natural", **THEMES["natural"]}
 
 
 def for_ui() -> dict:
@@ -1183,10 +1193,16 @@ studio's suggestion from footage_overview and say why in one line:
 - travel: "travel vlog", "our trip day by day", "vlog". Ask the trip title (suggest one from the
   places and month in footage_overview) and whether to keep their talking (default yes when the
   footage has speech). answers {title, talk}. Lengths 60 (Reel), 180, 300 (YouTube).
-THEMES (make_cut theme=..., or set_cut_look to change the look of a finished cut without
-re-planning): natural, energetic, cinematic, nostalgic, dreamy, chill, fun, clean, adventure,
-fresh, or auto (the studio picks: product=clean, recipe=fresh, travel=adventure, montage from the
-brief). A theme changes pace, transitions, colour, fonts and the music mood -- not which moments.
+TEMPLATES (2026-12-01): the style layer over a cut -- colour grade, effects tied to the music
+(flash, zoom punch, shake, glitch, zap, colour split, speed ramps, B&W hits), transitions, text
+style, overlays (grain, VHS, letterbox, frames) and sound effects. make_cut theme=<template id>
+picks one up front (auto: product=clean, recipe=fresh, travel=adventure, montage from the brief);
+on a finished cut set_cut_look template=<id> restyles it WITHOUT re-cutting (CPU, seconds, same
+moments and music). list_templates shows them (built-in ids: natural energetic cinematic nostalgic
+dreamy chill fun clean adventure fresh velocity glitch_drop zap punch_zoom photo_dump aesthetic
+y2k_vhs travel_recap neon_night bw_drama party_strobe mini_vlog). When the person wants something
+none of these give, or names a trend, design_template writes new ones from their words; tell them
+they can preview each on their own video in the Templates gallery. Never copy a trending song.
 REUSE (the person's choice, never automatic): footage_library lists their earlier footage (already
 watched), songs and studio clips; offer them when they fit ("use the song from your Goa video?")
 and import only what they pick. make_cut music=last keeps the last cut's song; music=write

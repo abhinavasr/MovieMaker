@@ -22,6 +22,7 @@ import ipaddress
 import json
 import logging
 import socket
+import time
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -29,7 +30,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from app import auth, db, gpuqueue, images, music, oauth, render, service, speech, voices
+from app import agentguide, auth, db, gpuqueue, images, music, oauth, render, service, speech, voices
 from app.config import cfg
 
 log = logging.getLogger("studio.mcp")
@@ -39,99 +40,11 @@ PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 VIDEO_LINK_TTL = 24 * 3600
 UPLOAD_LINK_TTL = 3600
 
-INSTRUCTIONS = """Story Studio turns pictures plus a story into a video on a single GPU.
-
-CHARACTERS FIRST (storyboards): set_characters (each with the story's description, a voice \
-brief, and goes_with = their outfit/object props and the film's style) -> draw_characters -> \
-show the person the pictures and let them choose (choose_looks; their own picture also counts) \
--> set_scenes with each scene's `characters` (and `wear` where an outfit or object changes) -> \
-draw_scene_pictures -> render_video. Nothing is made with a character before their look is \
-chosen. edit_picture changes part of a picture and keeps the rest.
-
-THE PERSON'S OWN FOOTAGE: for a video made from their own videos and photos, put the files in with \
-add_footage (public URLs) or send them to the editor's Footage tab (editor_url, files up to 2 GB); \
-the studio watches them. Four kinds (make_cut kind): montage (moments cut to music), product (an ad: \
-answers name, up to 3 features, offer, cta, where), recipe (answers dish, style quick|talk, the \
-recipe) and travel (a vlog day by day: answers title, talk). Call footage for what it found, the \
-suggested kind, look, length and shape; ask ONE short round (the kind's few answers, music: their \
-song / write one / keep the last cut's song / none), then make_cut. Offer footage_library when \
-their earlier footage or songs fit (reuse only what they pick). Never invent product claims or prices. Fix single shots \
-with swap_footage (moment, caption, speed); change the whole look with set_cut_look.
-
-PODCASTS: for a podcast, debate, interview or two-person discussion episode, call make_podcast \
-(it researches the web, fact-checks, writes the script and builds an editor production with \
-InfiniteTalk talking shots). If the person gave only a broad subject, ask ONE round of short \
-questions (the angle or question that interests them, length, language) and then start; never \
-more. Pass the topic in the person's own words plus their angle; leave hosts and lenses out \
-unless the person named them -- the podcast's showrunner picks the format (debate, \
-conversation or interview), the central question, the tone and two fitting hosts from the \
-topic. Poll get_podcast every minute or two; give the person editor_url when it is done. If \
-the person says stop, cancel it (cancel_podcast).
-
-THE EDITOR: every storyboard opens in the studio's editor at its `editor_url` (scenes, shots, \
-characters, voices, music, the mix, the studio's own assistant). Give the person editor_url when \
-they want to see or work on it there. A project with in_editor true is the person's production: \
-make fixes IN it (set_scenes, set_characters, edit_picture, render_video with `scenes` for just \
-the changed ones) -- never copy it into a new project, which leaves the person with several \
-half-versions and none of them in their editor.
-
-A project is made one of two ways, and `update_project` can switch it:
-- storyboard = WITH scenes. One picture per scene, each animated for a few seconds, joined \
-into one film. Silent unless a soundtrack was uploaded. Each scene has its own prompt, which \
-should describe what MOVES and how the CAMERA moves -- the model already has the picture.
-- single = WITHOUT scenes. One clip of up to ~15 s made from the story as the prompt, with up \
-to 9 reference pictures (called <Picture 1>, <Picture 2>... in the prompt) and generated sound.
-
-To regenerate a video: get_project, change the story or scenes, then render_video. In a \
-storyboard, pass `scenes` to render_video to regenerate only those scenes and keep the rest. \
-For a sharper result, update_project(upscale="refine" or "latent") delivers the video at twice \
-the size (experimental, off by default, about 2.5x the render time). \
-Rendering takes about 2 minutes per 5 seconds of video and runs one project at a time, so \
-render_video returns at once: call get_status every 20-30 seconds until status is \
-`succeeded`, then give the person the video_url. A picture that is in the conversation (generated \
-or attached) goes in with add_file. A file on the person's own disk that you can reach with a \
-shell goes in with get_upload_link; otherwise send them to the project page.
-
-The studio also makes still pictures with generate_image: from a prompt alone (text-to-image), \
-or from up to 4 source pictures plus a prompt saying what to change or combine (image-to-image). \
-`model` chooses FLUX.2 klein (default; pictures from text) or Qwen-Image-2.1 (turbo or base; strong at lettering, and the one that keeps a real person's face when you change their hair, clothes or background). \
-Sources can be a file in this chat, a public URL, an earlier image_id, or a project's pictures. \
-It usually finishes within the call (10-30 s); if it is still generating, call get_image. \
-To edit a result, pass its image_id as a source. To use one in a video, add_file(image_id=...).
-
-It also speaks text aloud with generate_speech (Qwen3-TTS): one of nine preset speakers, \
-optionally steered with `instruct` ("calm and slow", "excited"), or a clone of a voice clip \
-you supply. Sanskrit ślokas can be CHANTED (language=Sanskrit, Vāgdhenu; metre detected or given). \
-Burmese (Myanmar) text is spoken by VoxCPM2 with its own four speakers (Thiri, \
-Nandar, Kyaw, U_Ba) or a clone; Burmese script is detected automatically. Hindi has two \
-options: four native Hindi voices on VoxCPM2 (Meera, the default, Anaya, Arjun, Vikram) or any of \
-the nine Qwen voices (understandable, with a foreign accent); Devanagari is detected automatically. It usually finishes within the call; if not, call get_speech. Give the person the \
-audio_url. To use a clip as a storyboard soundtrack, add_file(speech_id=...).
-
-And it makes songs with generate_music (ACE-Step 1.5): describe a song in a sentence and it \
-writes the lyrics too, or give your own lyrics ([Verse]/[Chorus] tags) and a style, optionally \
-with a reference track for the sound. It can also cover, repaint a section of, extract a stem \
-from, add a layer to, extend, or build a band around (accompany) an existing track. Speech and songs wait in a queue while the \
-GPU is busy with pictures or videos; the reply gives the queue position. Poll get_music.
-
-Personal voices: a person can train their OWN voice from their recordings (they create it and \
-upload in their browser — get_voice_upload_link gives the page), then resing_song (change a \
-song's singer to them, mixed back on the original music), sing_song (a new song in their range \
-and manner, sung in their voice) and speak_as_voice. Voices are private to their owner. Poll \
-get_voice_job for results.
-
-Everything made or uploaded here is deleted 90 days after it last changed (each result says \
-`deleted_on`). Tell the person to download anything they want to keep and save their own copy. \
-Trained voices and voice profiles are the exception and are kept until deleted.
-
-Each storyboard scene has a use case, and each use case is made by the model built for it \
-(set_scenes `use_case`): animate (the default: the picture comes to life, MiniMax H3), perform \
-(references guide it), longtalk (the person talks or sings up to 60 s, InfiniteTalk; give the \
-voice with set_scene_voice), talk2 (two people in the picture talk, speaker 1 then 2; a voice \
-each), motion (the person copies a video's movements exactly, Wan Animate 2; give the video \
-with set_scene_video), recast (the person in the scene picture replaces someone in a video, \
-keeping its motion, place and sound, Viggle Remake; opts.who) and restyle (change a video's \
-look; opts.change). Talking, singing and remade scenes keep their sound in the film."""
+# The instructions every client gets at initialize: short, hard rules first (2026-12-05: the
+# old 7,616-character text was cut at ~4,195 by claude.ai, losing "never copy a production" and
+# the use cases). The full guide lives in app/agentguide.py and is served by get_guide, as
+# /skills/story-studio/SKILL.md and as /llms.txt.
+INSTRUCTIONS = agentguide.SHORT
 
 
 # --------------------------------------------------------------------------- views
@@ -344,10 +257,49 @@ def _get_project(user, args, base):
     return _describe(_project(user, args)["id"], base)
 
 
+def _base_title(title: str) -> str:
+    """"One Biscuit — Corrected Storyboard" -> "one biscuit": the part before a version suffix."""
+    import re
+    t = re.split(r"\s+[—–:|(\[]\s*|\s+-\s+", (title or "").strip().lower(), maxsplit=1)[0]
+    t = re.sub(r"\b(v\d+|copy|new|revised|fixed|final|corrected)\b", " ", t)
+    return " ".join(t.split())
+
+
+def _similar_production(user, title: str, story: str):
+    """An existing production this create_project would duplicate, or None (2026-12-05).
+
+    Codex 'fixed' a person's production by creating "One Biscuit — Corrected Storyboard" and then
+    "— Revised Opening and Spoon Shot" and deleting the original; an Ep01 batch had up to 7 projects
+    per clip. Only productions in the editor (the person's real ones) from the last 60 days count."""
+    import difflib
+    bt, st = _base_title(title), " ".join((story or "").split())[:800].lower()
+    for p in db.query("SELECT * FROM projects WHERE user_id=? AND mode='storyboard' AND created_at>? "
+                      "ORDER BY updated_at DESC LIMIT 200", (user.id, db.now() - 60 * 86400)):
+        if not db.params_of(p).get("editor"):
+            continue
+        if bt and len(bt) >= 3 and _base_title(p["title"]) == bt:
+            return p
+        other = " ".join((p["story"] or "").split())[:800].lower()
+        if len(st) > 80 and len(other) > 80 and \
+                difflib.SequenceMatcher(None, st, other).quick_ratio() > 0.9 and \
+                difflib.SequenceMatcher(None, st, other).ratio() > 0.85:
+            return p
+    return None
+
+
 def _create_project(user, args, base):
     title = str(args.get("title") or "").strip()
     if not title:
         raise HTTPException(400, "a title is required")
+    if not args.get("new_version"):
+        twin = _similar_production(user, title, str(args.get("story") or ""))
+        if twin is not None:
+            raise HTTPException(409, (
+                f"not created: the person already has this production, \"{twin['title']}\" "
+                f"(project_id {twin['id']}, editor_url {base}/edit/{twin['id']}). Make the fixes IN "
+                "it (set_scenes, set_characters, edit_picture, render_video with scenes=[...]); a "
+                "copy leaves them several half-versions. Only if the person explicitly asked for a "
+                "separate new production, call create_project again with new_version=true."))
     project_id = service.create_project(user, title, str(args.get("mode") or "storyboard"),
                                         str(args.get("story") or ""))
     orientation = args.get("orientation")
@@ -426,6 +378,14 @@ async def _add_file(user, args, base):
         out["added"] = added
         return out
     if args.get("speech_id"):
+        if db.params_of(project).get("editor"):
+            # 2026-12-05: a Burmese episode got one preset-voice narration as a soundtrack on top
+            # of its lines; the studio assistant then spent 46 steps undoing it.
+            raise HTTPException(400, (
+                "this production is in the editor, where speech belongs to scenes, not to a "
+                "soundtrack: give a talking scene its voice with set_scene_voice (use_case longtalk "
+                "or talk2), or let the person add lines in the editor's timeline (editor_url). "
+                "Narration: one unseen narrator = one designed voice."))
         added = speech.add_to_project(user, str(args["speech_id"]), project)
         out = _describe(project["id"], base)
         out["added"] = added
@@ -495,8 +455,53 @@ def _set_scenes(user, args, base):
     scenes = args.get("scenes")
     if not isinstance(scenes, list) or not scenes or not all(isinstance(s, dict) for s in scenes):
         raise HTTPException(400, "scenes must be a list of {scene, prompt, title?, seconds?}")
-    service.set_scenes(project, [{k: v for k, v in s.items() if k != "seconds" or not
-                                  s.get("use_case")} for s in scenes])
+    # Validate the whole list before any write (2026-12-05: a bad use_case used to leave the
+    # scenes half-written, and a scene number past the end raised IndexError -> "internal error").
+    numbers = []
+    for i, s in enumerate(scenes, 1):
+        try:
+            numbers.append(int(s.get("scene", i)))
+        except (TypeError, ValueError):
+            raise HTTPException(400, f"scene {i}: `scene` must be a number")
+        if s.get("use_case") is not None and s["use_case"] not in USE_CASES:
+            raise HTTPException(400, f"scene {numbers[-1]}: use_case must be one of {', '.join(USE_CASES)}")
+        if s.get("characters") is not None and not isinstance(s["characters"], list):
+            raise HTTPException(400, f"scene {numbers[-1]}: characters must be a list of names")
+    in_editor = bool(db.params_of(project).get("editor"))
+    have = max(len(service.shots_of(project["id"])), len(service.images_of(project["id"])))
+    if len(set(numbers)) != len(numbers) or any(n < 1 for n in numbers):
+        raise HTTPException(400, f"each scene number must be 1 or more and appear once; got {numbers}")
+    if in_editor:
+        # 2026-12-05, ChatGPT: "the episode guide instructs me to configure scenes before
+        # generating pictures, but set_scenes rejects scenes without existing pictures." In an
+        # editor production scenes come FIRST (draw_scene_pictures draws them from their prompt and
+        # characters): numbers past the end create new scenes, in order, without gaps.
+        new = sorted(n for n in numbers if n > have)
+        if new and new != list(range(have + 1, have + len(new) + 1)):
+            raise HTTPException(400, f"this production has {have} scene(s); new scenes must "
+                                     f"continue from {have + 1} without gaps (got {new})")
+        if new:
+            if not editor.scenes_of(project["id"]):
+                editor.add_scene(project, title=project["title"][:80])
+            part = editor.scenes_of(project["id"])[-1]["id"]
+            for n in new:
+                s = next(x for x in scenes if int(x.get("scene", 0)) == n)
+                editor.add_shot(project, part, title=str(s.get("title") or f"Scene {n}")[:80],
+                                prompt=str(s.get("prompt") or ""), seconds=s.get("seconds"))
+        shots = service.shots_of(project["id"])
+        for s in scenes:
+            if int(s["scene"]) <= have:
+                editor.edit_shot(project, shots[int(s["scene"]) - 1]["id"],
+                                 **{k: s[k] for k in ("prompt", "title", "seconds") if s.get(k) is not None})
+    else:
+        # A picture-first storyboard: each scene is one of its pictures.
+        bad = sorted({n for n in numbers if n > have})
+        if bad:
+            raise HTTPException(400, (
+                f"scene numbers must be between 1 and {have} (one per picture); got {numbers}. "
+                "Add pictures first (add_file) for more scenes."))
+        service.set_scenes(project, [{k: v for k, v in s.items() if k != "seconds" or not
+                                      s.get("use_case")} for s in scenes])
     # Use cases: one model per job (the same list as the editor's "What happens in this shot?").
     shots = service.shots_of(project["id"])
     for s in scenes:
@@ -712,6 +717,12 @@ async def _draw_characters(user, args, base):
 def _choose_looks(user, args, base):
     from app import editor
     project = _project(user, args)
+    if args.get("person_chose") is not True:
+        # 2026-12-05: looks were "chosen" three minutes after being drawn, nobody having seen them.
+        raise HTTPException(400, (
+            "show the person the character pictures (list_characters gives their links) and ask "
+            "which look they want. Call choose_looks with person_chose=true only after they "
+            "answered; until then nothing is drawn, voiced or rendered with those characters."))
     pid = project["id"]
     names = args.get("characters") or []
     ids = [editor.resolve_ref(pid, str(n)) for n in names] if names else \
@@ -755,10 +766,15 @@ async def _edit_picture(user, args, base):
                     "(get_image if one is still generating)"}
 
 
-def _use_picture(user, args, base):
+async def _use_picture(user, args, base):
     from app import editor
     project = _project(user, args)
     image_id = str(args.get("image_id") or "")
+    if not image_id:
+        pic = await _picture_arg(user, args)
+        if pic is None:
+            raise HTTPException(400, "give the picture as `file`, `base64`, `picture_url` or `image_id`")
+        image_id = editor._import_picture(user, pic[0], pic[1])
     if args.get("scene"):
         shot = _scene_shot(project, args)
         editor.set_picture(project, user, shot["id"], image_id)
@@ -824,11 +840,22 @@ async def _render_video(user, args, base):
     out = _status(project["id"], base)
     out["next"] = ("queued; call get_status every 20-30 seconds until status is `succeeded`. "
                    "Roughly 2 minutes per 5 seconds of video being generated.")
+    if db.params_of(project).get("editor") and not db.one(
+            "SELECT 1 FROM prod_refs WHERE project_id=? AND kind='character' LIMIT 1", (project["id"],)):
+        out["note"] = ("this production has no characters, so people and creatures will look "
+                       "different from scene to scene. For a series or any recurring character, use "
+                       "set_characters -> draw_characters -> choose_looks first (get_guide('episode')).")
     return out
 
 
 def _get_status(user, args, base):
-    return _status(_project(user, args)["id"], base)
+    pid = _project(user, args)["id"]
+    out = _status(pid, base)
+    from app import crew
+    cs = crew.status(pid)
+    if cs.get("stage") not in (None, "not started"):
+        out["picture_crew"] = cs          # the multi-agent picture crew's stage + compact report
+    return out
 
 
 # Kept well under the ~100 s at which the Cloudflare edge cuts a request: past
@@ -1370,6 +1397,20 @@ async def _footage_library(user, args, base):
     return await editor._t_library(user, args, base)
 
 
+async def _list_templates(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    return await editor._t_templates(user, args, base)
+
+
+async def _design_template(user, args, base):
+    from app import editor
+    editor.production(user, str(args.get("project_id") or ""))
+    out = await editor._t_design_template(user, args, base)
+    out["editor_url"] = f"{base}/edit/{args['project_id']}?view=footage"
+    return out
+
+
 async def _set_cut_look(user, args, base):
     from app import editor
     editor.production(user, str(args.get("project_id") or ""))
@@ -1384,7 +1425,141 @@ async def _swap_footage(user, args, base):
     return await editor._t_swap_footage(user, args, base)
 
 
+async def _picture_arg(user, args) -> tuple[str, bytes] | None:
+    """A picture handed over as `file` (ChatGPT's conversation file), `base64`, `picture_url` or
+    `image_id`: (name, bytes), or None if none was given."""
+    limit = 30 * 1024 * 1024
+    ref, raw64 = args.get("file"), args.get("base64")
+    if isinstance(ref, dict) and ref.get("download_url"):
+        name, _c, raw = await _fetch_public(str(ref["download_url"]), limit)
+        return str(ref.get("file_name") or name or "picture.png"), raw
+    if isinstance(ref, str) and ref.startswith(("http://", "https://")):
+        name, _c, raw = await _fetch_public(ref, limit)
+        return name or "picture.png", raw
+    if args.get("picture_url"):
+        name, _c, raw = await _fetch_public(str(args["picture_url"]), limit)
+        return name or "picture.png", raw
+    if isinstance(raw64, str) and raw64:
+        if raw64.startswith("data:"):
+            raw64 = raw64.partition(",")[2]
+        try:
+            return "picture.png", base64.b64decode(raw64, validate=False)
+        except ValueError:
+            raise HTTPException(400, "base64 is not valid base64")
+    if args.get("image_id"):
+        row = images.owned_image(user, str(args["image_id"]))
+        if not row["path"] or not Path(row["path"]).exists():
+            raise HTTPException(400, "that image is not finished yet; call get_image first")
+        return f"{row['id']}.png", Path(row["path"]).read_bytes()
+    return None
+
+
+async def _add_character_sheet(user, args, base):
+    from app import charsheet
+    project = _project(user, args)
+    if not db.params_of(project).get("editor"):
+        raise HTTPException(400, "characters and places belong to editor productions "
+                                 "(create_project with a format)")
+    pic = await _picture_arg(user, args)
+    if pic is None:
+        raise HTTPException(400, "give the sheet as `file` (a picture in this conversation), "
+                                 "`base64`, `picture_url` or `image_id`")
+    kind = str(args.get("kind") or "")
+    if kind and kind not in ("character", "location", "prop"):
+        raise HTTPException(400, "kind must be character, location or prop")
+    out = await charsheet.import_sheet(
+        project, user, pic[1], name=str(args.get("name") or ""), kind=kind,
+        description=str(args.get("description") or ""), voice=str(args.get("voice") or ""),
+        person_chose=args.get("person_chose") is True, filename=pic[0])
+    chars = _list_characters(user, {"project_id": project["id"]}, base)
+    out["characters"] = chars.get("characters", chars)
+    out["next"] = ("show the person the result (the character's picture links above). "
+                   + ("" if out.get("look_chosen") or out["kind"] != "character" else
+                      "When they approve it, call choose_looks(person_chose=true). ")
+                   + "Then set_scenes with each scene's `characters`, and set_lines for what "
+                     "they say.")
+    return out
+
+
+async def _set_lines(user, args, base):
+    """Spoken lines under scenes, each in its speaker's own voice (2026-12-05)."""
+    from app import editor
+    project = _project(user, args)
+    pid = project["id"]
+    if not db.params_of(project).get("editor"):
+        raise HTTPException(400, "lines belong to editor productions; for an older storyboard use "
+                                 "generate_speech + add_file(speech_id) as its soundtrack")
+    lines = args.get("lines")
+    if not isinstance(lines, list) or not lines or len(lines) > 200:
+        raise HTTPException(400, "lines must be a list of 1-200 {scene, speaker, text}")
+    shots = service.shots_of(pid)
+    plan, problems = [], []
+    for i, ln in enumerate(lines, 1):
+        if not isinstance(ln, dict) or not str(ln.get("text") or "").strip():
+            problems.append(f"line {i}: needs text")
+            continue
+        try:
+            n = int(ln.get("scene"))
+        except (TypeError, ValueError):
+            problems.append(f"line {i}: scene must be a number")
+            continue
+        if not 1 <= n <= len(shots):
+            problems.append(f"line {i}: there is no scene {n} (1..{len(shots)})")
+            continue
+        who = str(ln.get("speaker") or "").strip()
+        rid = editor.resolve_ref(pid, who) if who else None
+        if who and not rid:
+            problems.append(f"line {i}: no character or narrator called {who!r} -- add them with "
+                            "set_characters (a narrator: kind voice) first")
+            continue
+        plan.append((shots[n - 1]["id"], str(ln["text"]).strip()[:1200], rid,
+                     str(ln.get("delivery") or "")[:300]))
+    if problems:
+        raise HTTPException(400, "nothing added: " + "; ".join(problems[:12]))
+    added = [editor.add_script(project, sid, text, rid, instruct) for sid, text, rid, instruct in plan]
+    return {"lines_added": len(added), "clip_ids": added,
+            "note": ("each line is voiced automatically in its speaker's own voice (a character "
+                     "without one gets a voice designed from its description first); lip-sync, "
+                     "longtalk and talk2 scenes speak the lines under them. Check progress with "
+                     "get_project; the person can listen in the editor."),
+            "editor_url": f"{base}/edit/{pid}"}
+
+
+def _review_scenes(user, args, base):
+    """The studio's own verdicts + ONE contact sheet of every scene (2026-12-05)."""
+    from app import review
+    project = _project(user, args)
+    out = review.review(project["id"])
+    if args.get("sheet", True):
+        sheet = review.contact_sheet(project["id"], 1280)
+        if sheet:
+            out["_preview"] = sheet
+    out["editor_url"] = f"{base}/edit/{project['id']}"
+    out["next"] = ("critique what you see: send every fix in ONE revise_scenes call; the studio "
+                   "applies, re-judges and keeps the better picture")
+    return out
+
+
+def _revise_scenes(user, args, base):
+    from app import review
+    project = _project(user, args)
+    notes = args.get("notes")
+    if not isinstance(notes, list) or not notes or len(notes) > 30:
+        raise HTTPException(400, "notes must be a list of 1-30 {scene, note, redraw?}")
+    return review.revise(project, user, notes)
+
+
+def _get_guide(user, args, base):
+    return agentguide.guide(str(args.get("topic") or ""))
+
+
 TOOLS = [
+    _tool("get_guide", "How to use Story Studio",
+          "The step-by-step recipe for a job, with the rules that keep the person's work safe. "
+          "Call it BEFORE starting an episode, podcast or footage cut. topic: "
+          + ", ".join(agentguide.TOPICS) + " (omit for the list).",
+          _get_guide,
+          {"topic": {"type": "string", "enum": list(agentguide.TOPICS)}}, [], read_only=True),
     _tool("list_projects", "List projects",
           "List the signed-in person's video projects, newest first, with each one's mode "
           "(storyboard = with scenes, single = without) and whether it has a finished video.",
@@ -1420,7 +1595,11 @@ TOOLS = [
                                           "pick what suits the request."},
            "story": {"type": "string",
                      "description": "Storyboard: the story to split into scenes. Single: the "
-                                    "prompt itself — motion, camera and sound."}},
+                                    "prompt itself — motion, camera and sound."},
+           "new_version": {"type": "boolean",
+                           "description": "Only when the person explicitly asked for a SEPARATE "
+                                          "new production next to an existing one with the same "
+                                          "title or story. Otherwise fix the existing one in place."}},
           ["title", "mode"]),
     _tool("update_project", "Change story or settings",
           "Change a project's title, story or settings; anything left out is kept. Setting "
@@ -1514,13 +1693,24 @@ TOOLS = [
                           "move": {"type": "string", "enum": ["in", "out", "left", "right", "still"]},
                           "sound": {"type": "boolean"}, "seconds": {"type": "number"},
                           "frame": {"type": "object"}}, ["project_id", "shot_id"]),
-    _tool("set_cut_look", "Change the look of a footage cut",
-          "Change the look of a finished footage cut -- colour, fonts, transitions, opening and "
-          "ending -- without re-cutting: the same moments and music, the shots re-rendered in seconds.",
-          _set_cut_look, {"project_id": {"type": "string"},
-                          "theme": {"type": "string", "enum": ["natural", "energetic", "cinematic", "nostalgic",
-                                                               "dreamy", "chill", "fun", "clean", "adventure",
-                                                               "fresh"]}}, ["project_id", "theme"]),
+    _tool("set_cut_look", "Put a template on a footage cut",
+          "Put a TEMPLATE on a finished footage cut without re-cutting -- colour, effects tied to the "
+          "music (flash, zoom punch, glitch, zap, speed ramps...), transitions, text style, overlays and "
+          "sound effects -- the same moments and music, re-rendered on the CPU in seconds. theme = a "
+          "template id from list_templates.",
+          _set_cut_look, {"project_id": {"type": "string"}, "theme": {"type": "string"},
+                          "sfx": {"type": "boolean"}}, ["project_id", "theme"]),
+    _tool("list_templates", "List templates for a footage cut",
+          "The templates for a footage cut: built-in (velocity, glitch_drop, photo_dump, cinematic, ...), "
+          "the person's own and shared ones, what each does, and which is in use.",
+          _list_templates, {"project_id": {"type": "string"}}, ["project_id"], read_only=True),
+    _tool("design_template", "Design new templates with the studio's AI",
+          "Have the studio's thinking model design NEW templates for a cut from a vibe in the person's "
+          "words, a trend they describe (style only, never a song), or a change to an existing template "
+          "(base_template). They appear in the person's Templates gallery to preview and use.",
+          _design_template, {"project_id": {"type": "string"}, "vibe": {"type": "string"},
+                             "trend": {"type": "string"}, "base_template": {"type": "string"},
+                             "count": {"type": "integer"}}, ["project_id"]),
     _tool("add_media", "Add pictures or audio by URL",
           "Add pictures (PNG/JPEG/WebP) or audio to a project from public http(s) URLs, in "
           "order. In a storyboard each picture becomes a scene; in a single clip each is a "
@@ -1588,8 +1778,8 @@ TOOLS = [
                               "use_case": {"type": "string", "enum": ["animate", "perform",
                                            "longtalk", "talk2", "motion", "recast", "restyle"],
                                            "description": "What happens in this scene; each "
-                                           "is made by the model built for it (see the server "
-                                           "instructions)."},
+                                           "is made by the model built for it (get_guide "
+                                           "topic use_cases)."},
                               "characters": {"type": "array", "items": {"type": "string"},
                                              "description": "the characters/places/objects in this "
                                                             "scene, by name (set_characters)"},
@@ -1650,12 +1840,11 @@ TOOLS = [
           "Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project "
           "`pictures` and `urls` — numbered in THAT order, which is what \"picture 1\" in "
           "the prompt refers to. An edit with no size given comes back at the first "
-          "source's size. `model` -- CHOOSE it for the action (measured 2026-11-28): "
-          "flux-2-klein-9b (the default) for pictures from text and scenery; qwen-image-2.1 to "
-          "change one thing in a real photo of a person (hair, clothes, background) while "
-          "keeping their face exactly -- klein changes the face; qwen-image-edit-2511 to put "
-          "people from several pictures into one new scene; qwen-image-2.1 / -turbo for "
-          "lettering and text in pictures. "
+          "source's size. `model`: leave it out -- minimax-h3-image (the default) does text-to-image, "
+          "edits and pictures from references (refer to them as <Picture 1>, <Picture 2>...), "
+          "keeping a person's identity. nemotron-image composes crowded, many-subject scenes best "
+          "but takes no source pictures. Use a qwen-image model ONLY when the person explicitly "
+          "asks for Qwen. "
           "Usually returns the finished picture within the call; if `status` is not "
           "`succeeded`, call get_image. Counts against the account's hourly image limit.",
           _generate_image,
@@ -1708,26 +1897,21 @@ TOOLS = [
           "Burmese and these four speak only Burmese. A clone can speak Burmese whatever "
           "language the clip is in; for Burmese the clone uses the audio only, so "
           "reference_text, match and temperature have no effect. HINDI: text in Devanagari "
-          "(or language=Hindi) has two choices of voice. The default is one of four native "
-          "Hindi speakers on VoxCPM2: Meera (default), Anaya, Arjun, Vikram; they speak only "
-          "Hindi and pronounce it like native speakers. Any of the nine Qwen speakers (Ryan, "
-          "Serena, ...) can also be picked for Hindi: clear, but with a noticeable foreign "
-          "accent. Hindi clones run on VoxCPM2 like Burmese ones. SANSKRIT ŚLOKA CHANT: "
+          "(or language=Hindi): native VoxCPM2 speakers Meera (default), Anaya, Arjun, Vikram "
+          "(Hindi only), or any Qwen speaker with a foreign accent; Hindi clones run on VoxCPM2. SANSKRIT ŚLOKA CHANT: "
           "language=Sanskrit (or speaker=Vagdhenu) CHANTS the text as a traditional "
           "recitation with Vāgdhenu, a metre-aware model with one voice. It is never "
           "auto-detected, because Hindi and Sanskrit share Devanagari. Pass the verse in any "
           "Indian script or IAST; several ślokas (each ending in ॥) are chanted one by one and "
           "joined. The metre is detected unless `meter` is given; the result's message names "
-          "the metre used. No cloning and no `instruct`. By default "
+          "the metre used; no cloning or `instruct`. By default "
           "(match=style) the clone copies the speaker's accent, pace and delivery: that needs "
           "the clip's exact words, which are transcribed automatically if `reference_text` is "
           "not given (pass it when you know it — accuracy matters). match=timbre copies only "
           "the voice colour. `takes` (1-3) makes variations to choose from; `seed` repeats "
           "one. Up to 1200 characters per clip — split longer text. "
-          "Usually returns the finished clip within the call; if `status` is not "
-          "`succeeded`, call get_speech. While the GPU is busy with pictures or videos the "
-          "clip waits in a queue (the reply says its position) and runs when the card is "
-          "free. Counts against the account's hourly speech limit.",
+          "Usually finishes within the call; otherwise poll get_speech (it may wait in a queue "
+          "behind pictures/videos; the reply gives its position).",
           _generate_speech,
           {"text": {"type": "string", "maxLength": speech.MAX_TEXT,
                     "description": "The words to speak."},
@@ -1962,10 +2146,14 @@ TOOLS = [
           ["project_id"]),
     _tool("choose_looks", "Choose characters' looks",
           "Record that the person has chosen these characters' looks (omit `characters` for all "
-          "of them). Call it ONLY when the person said so. Until then no scene picture, voice or "
-          "video is made with a character.",
+          "of them). Call it ONLY after showing the person the pictures and hearing their choice. "
+          "Until then no scene picture, voice or video is made with a character.",
           _choose_looks,
-          {**_PID, "characters": {"type": "array", "items": {"type": "string"}}}, ["project_id"]),
+          {**_PID, "characters": {"type": "array", "items": {"type": "string"}},
+           "person_chose": {"type": "boolean",
+                            "description": "true = the person saw the pictures and chose. "
+                                           "Never set it on your own judgement."}},
+          ["project_id", "person_chose"]),
     _tool("design_voice", "Design a character's voice",
           "Design (or redesign) a character's own voice from a voice brief (or their "
           "description). expressive=true keeps the same voice but makes it livelier (a new "
@@ -1985,12 +2173,82 @@ TOOLS = [
            "model": {"type": "string"}},
           ["project_id", "instruction"]),
     _tool("use_picture", "Use a picture",
-          "Put an image (an edit_picture option, a generate_image result) in as a scene's picture "
-          "or a character's picture (that also chooses the character's look).",
+          "Put a picture in as a scene's picture (it becomes that scene's first frame) or a "
+          "character's picture (that also chooses the character's look). PREFERRED: draw scene "
+          "pictures with YOUR OWN image tool and pass them here as `file` (or base64 / "
+          "picture_url); the studio turns them into video. No image tool? Use a studio picture "
+          "(generate_image, edit_picture) as image_id, or draw_scene_pictures.",
           _use_picture,
-          {**_PID, "image_id": {"type": "string"}, "scene": {"type": "integer", "minimum": 1},
-           "character": {"type": "string"}},
-          ["project_id", "image_id"]),
+          {**_PID, "image_id": {"type": "string"}, "file": {"type": "object", "description": "A picture in this conversation (one you generated or the person attached).",
+                    "properties": {"download_url": {"type": "string"}, "file_id": {"type": "string"}},
+                    "required": ["download_url", "file_id"]},
+           "base64": {"type": "string"}, "picture_url": {"type": "string"},
+           "scene": {"type": "integer", "minimum": 1}, "character": {"type": "string"}},
+          ["project_id"], meta={"openai/fileParams": ["file"]}),
+    _tool("add_character_sheet", "Add a character or place from one picture",
+          "The best way to make a character or place: draw ONE reference sheet with your own "
+          "image tool, or with generate_image if you have none (a turnaround on a plain background: front, three-quarter, side, back and "
+          "a face close-up; for a place: the main view plus wide / reverse / detail / aerial "
+          "views) and pass it here. The studio's own model cuts it into views, says which is "
+          "which, writes the description and (for a character) a voice brief, and makes the "
+          "asset every scene draws from. One plain picture also works: the studio then draws "
+          "the other views itself. Same name again = replace that look. person_chose=true only "
+          "if the person approved this look; else show them and call choose_looks after.",
+          _add_character_sheet,
+          {**_PID, "file": {"type": "object", "description": "A picture in this conversation (one you generated or the person attached).",
+                    "properties": {"download_url": {"type": "string"}, "file_id": {"type": "string"}},
+                    "required": ["download_url", "file_id"]},
+           "base64": {"type": "string", "description": "Alternative: the picture's bytes, base64."},
+           "picture_url": {"type": "string", "description": "Alternative: a public picture URL."},
+           "image_id": {"type": "string", "description": "Alternative: a studio picture."},
+           "name": {"type": "string", "description": "The character's or place's name."},
+           "kind": {"type": "string", "enum": ["character", "location", "prop"],
+                    "description": "Leave out to let the studio decide from the picture."},
+           "description": {"type": "string", "description": "Optional: what the story says about them."},
+           "voice": {"type": "string", "description": "Optional voice brief (characters), e.g. "
+                     "\"warm older woman, slow, Burmese\"."},
+           "person_chose": {"type": "boolean"}},
+          ["project_id"], meta={"openai/fileParams": ["file"]}),
+    _tool("review_scenes", "Review the scene pictures",
+          "ONE contact sheet of every scene picture (a single image) plus the studio's own judge "
+          "verdict per scene (score, problems, suggested fix) and a continuity check of the whole "
+          "sequence against the character sheets. Look at it and critique: does each scene show "
+          "the story moment, with the right characters in their approved looks and the film's "
+          "style? Then send ALL fixes in one revise_scenes call. Pictures without a verdict are "
+          "judged in the background (call again in a few minutes). Cheap: use it instead of "
+          "get_image on each scene.",
+          _review_scenes,
+          {**_PID, "sheet": {"type": "boolean", "description": "include the contact sheet (default true)"}},
+          ["project_id"], read_only=True),
+    _tool("revise_scenes", "Fix scene pictures from notes",
+          "Fix many scenes in ONE call: [{scene, note, redraw?}]. Each note is a plain instruction "
+          "for that scene's picture (\"the turtle bites the middle of the stick; the geese hold the "
+          "ends in their beaks\"). The studio edits the picture (or draws it again when "
+          "redraw=true -- for a wrong composition), judges the new one against the current one and "
+          "keeps the better. Runs in the background, one scene at a time (~30-60 s each); then "
+          "call review_scenes.",
+          _revise_scenes,
+          {**_PID, "notes": {"type": "array", "minItems": 1, "maxItems": 30, "items": {
+              "type": "object", "required": ["scene", "note"],
+              "properties": {"scene": {"type": "integer", "minimum": 1},
+                             "note": {"type": "string", "maxLength": 600},
+                             "redraw": {"type": "boolean"}}}}},
+          ["project_id", "notes"]),
+    _tool("set_lines", "Add spoken lines",
+          "What is SAID in an editor production: dialogue and narration under scenes, each line "
+          "voiced automatically in its speaker's own voice (designed from the character's voice "
+          "brief, a preset, or a cloned sample). speaker = a character's name, or a narrator "
+          "added with set_characters(kind=voice); leave it out for an unassigned line. Lip-sync "
+          "(longtalk/talk2) scenes speak the lines under them; other scenes play them over the "
+          "picture. delivery = how to say it (\"whispering, scared\").",
+          _set_lines,
+          {**_PID, "lines": {"type": "array", "minItems": 1, "maxItems": 200, "items": {
+              "type": "object", "required": ["scene", "text"],
+              "properties": {"scene": {"type": "integer", "minimum": 1},
+                             "speaker": {"type": "string"},
+                             "text": {"type": "string", "maxLength": 1200},
+                             "delivery": {"type": "string"}}}}},
+          ["project_id", "lines"]),
     _tool("draw_scene_pictures", "Draw scene pictures",
           "Storyboard only. Draw each scene's picture (or `scenes`) from its characters, their "
           "outfits and its place, keeping each character the same person; scenes of one camera "
@@ -2096,7 +2354,56 @@ def _error(msg_id, code: int, message: str) -> dict:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": code, "message": message}}
 
 
-async def _call_tool(user: auth.User, params: dict, base: str) -> dict:
+def _client_name(request: Request) -> str:
+    """The OAuth client behind this bearer token ("Claude", "ChatGPT", ...), or ""."""
+    header = request.headers.get("authorization", "")
+    if not header.lower().startswith("bearer "):
+        return ""
+    row = db.one("SELECT c.name FROM oauth_tokens t LEFT JOIN oauth_clients c ON c.id=t.client_id "
+                 "WHERE t.token_hash=? AND t.kind='access'", (oauth._h(header[7:].strip()),))
+    return (row["name"] if row and row["name"] else "")[:80]
+
+
+def _trim_args(args) -> str:
+    """The call's arguments for the log: long strings cut, file bytes dropped."""
+    def cut(v, depth=0):
+        if isinstance(v, str):
+            return v if len(v) <= 300 else v[:300] + f"…(+{len(v) - 300})"
+        if isinstance(v, dict):
+            return {k: ("<bytes>" if "base64" in k or k == "file" else cut(x, depth + 1))
+                    for k, x in list(v.items())[:40]} if depth < 4 else "{…}"
+        if isinstance(v, list):
+            return [cut(x, depth + 1) for x in v[:30]] if depth < 4 else "[…]"
+        return v
+    try:
+        return json.dumps(cut(args), ensure_ascii=False)[:4000]
+    except (TypeError, ValueError):
+        return ""
+
+
+def _log_call(user, client: str, name: str, args: dict, ok: bool, error: str, started: float) -> None:
+    try:
+        db.run("INSERT INTO mcp_calls (user_id, client, tool, project_id, args, ok, error, ms, "
+               "created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+               (user.id, client, str(name)[:80], str(args.get("project_id") or "")[:60] or None,
+                _trim_args(args), 1 if ok else 0, (error or "")[:2000] or None,
+                int((time.monotonic() - started) * 1000), db.now()))
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("could not log mcp call %s: %s", name, exc)
+    log.info("mcp %s [%s] %s %s%s", user.username, client or "?", name, "ok" if ok else "REFUSED",
+             f": {error[:200]}" if not ok and error else "")
+
+
+async def _call_tool(user: auth.User, params: dict, base: str, client: str = "") -> dict:
+    started = time.monotonic()
+    out = await _call_tool_inner(user, params, base)
+    args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+    err = out["content"][0]["text"] if out.get("isError") and out.get("content") else ""
+    _log_call(user, client, params.get("name"), args, not out.get("isError"), err, started)
+    return out
+
+
+async def _call_tool_inner(user: auth.User, params: dict, base: str) -> dict:
     tool = _BY_NAME.get(params.get("name"))
     if tool is None:
         raise KeyError(params.get("name"))
@@ -2124,7 +2431,7 @@ async def _call_tool(user: auth.User, params: dict, base: str) -> dict:
                 "isError": True}
 
 
-async def _handle(user: auth.User, msg, base: str) -> dict | None:
+async def _handle(user: auth.User, msg, base: str, client: str = "") -> dict | None:
     if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
         return _error(None, -32600, "not a JSON-RPC 2.0 message")
     method, msg_id = msg.get("method"), msg.get("id")
@@ -2138,7 +2445,7 @@ async def _handle(user: auth.User, msg, base: str) -> dict | None:
         return _result(msg_id, {
             "protocolVersion": wanted if wanted in PROTOCOLS else PROTOCOLS[0],
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "story-studio", "title": "Story Studio", "version": "1.2.0"},
+            "serverInfo": {"name": "story-studio", "title": "Story Studio", "version": "1.3.0"},
             "instructions": INSTRUCTIONS,
         })
     if method == "ping":
@@ -2150,7 +2457,7 @@ async def _handle(user: auth.User, msg, base: str) -> dict | None:
         return _result(msg_id, {"tools": [t["spec"] for t in TOOLS]})
     if method == "tools/call":
         try:
-            return _result(msg_id, await _call_tool(user, params, base))
+            return _result(msg_id, await _call_tool(user, params, base, client))
         except KeyError as exc:
             return _error(msg_id, -32602, f"unknown tool {exc}")
     return _error(msg_id, -32601, f"method not found: {method}")
@@ -2178,10 +2485,11 @@ async def mcp_post(request: Request):
     except ValueError:
         return JSONResponse(_error(None, -32700, "parse error"), status_code=400)
     base = service.base_url(request)
+    client = _client_name(request)
     if isinstance(body, list):
-        answers = [a for a in [await _handle(user, m, base) for m in body] if a is not None]
+        answers = [a for a in [await _handle(user, m, base, client) for m in body] if a is not None]
         return JSONResponse(answers) if answers else Response(status_code=202)
-    answer = await _handle(user, body, base)
+    answer = await _handle(user, body, base, client)
     return JSONResponse(answer) if answer is not None else Response(status_code=202)
 
 
@@ -2193,3 +2501,27 @@ async def mcp_other(request: Request):
     # No server-initiated stream and no session to end; the spec's answer for
     # both is 405, and clients carry on with POST alone.
     return Response(status_code=405, headers={"Allow": "POST"})
+
+
+# --------------------------------------------------------------------------- the guide, published
+# 2026-12-05: the same text as get_guide, for clients that install Agent Skills (SKILL.md), for the
+# draft /.well-known/agent-skills discovery index, and as /llms.txt. Public: it holds no data.
+
+from fastapi.responses import PlainTextResponse  # noqa: E402
+
+
+@router.get("/skills/story-studio/SKILL.md")
+async def skill_md(request: Request):
+    return PlainTextResponse(agentguide.skill_md(service.base_url(request)),
+                             media_type="text/markdown; charset=utf-8")
+
+
+@router.get("/.well-known/agent-skills/index.json")
+@router.get("/.well-known/skills/index.json")
+async def skills_index(request: Request):
+    return JSONResponse(agentguide.skills_index(service.base_url(request)))
+
+
+@router.get("/llms.txt")
+async def llms_txt(request: Request):
+    return PlainTextResponse(agentguide.llms_txt(service.base_url(request)))

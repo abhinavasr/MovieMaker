@@ -10,15 +10,20 @@
     <input class="ed-title" id="ptitle" value="{{ project.title }}" aria-label="Production title" maxlength="120">
     <nav class="ed-views" aria-label="Views">
       <button type="button" data-view="storyboard" class="on">▦ <span class="t">Storyboard</span></button>
-      <button type="button" data-view="footage" title="Your own videos, photos and songs: the studio picks the best moments and cuts them to music">🎞 <span class="t">Footage</span></button>
-      <button type="button" data-view="assets">🖼 <span class="t">Assets</span></button>
+      {# 2026-12-05: nav quick wins -- Footage shows only for cuts or productions with footage
+         (editor.js); the Assets view is gone: it repeated the left column's Story and References,
+         the strip's shots and the timeline's clips. ?view=assets falls back to the storyboard. #}
+      <button type="button" data-view="footage" hidden title="Your own videos, photos and songs: the studio picks the best moments and cuts them to music">🎞 <span class="t">Footage</span></button>
       <button type="button" data-view="timeline">☰ <span class="t">Timeline</span></button>
     </nav>
     <div class="ed-render" id="render-state" aria-live="polite"></div>
     <div class="ed-topr">
       <button class="ed-btn sm danger" id="stop-ai" type="button" hidden title="Stop every AI operation in this production">■ <span class="t">Stop</span></button>
-      <button class="ed-btn sm" id="draw-missing" type="button" title="Step 1 · Draw pictures: the missing character and place pictures, then a picture for every shot without one. No video is made.">🖼 <span class="t">Pictures</span><b class="n" hidden></b></button>
-      <button class="ed-btn sm" id="render-missing" type="button" title="Step 2 · Make videos: every shot that has a picture and no up-to-date clip">🎬 <span class="t">Videos</span><b class="n" hidden></b></button>
+      {# 2026-12-05: nav quick wins -- ONE "next step" button ("whats pending?"; a film was exported
+         silent because its lines were never voiced). It names the step and its count; the old
+         Pictures / Videos buttons moved to the ⋯ menu. #}
+      <button class="ed-btn sm gold ed-next" id="next-step" type="button" hidden><span class="lbl"></span></button>
+      <button class="ed-btn sm tpl-open" id="tpl-btn" type="button" title="Restyle this cut with a template: colour, effects, text — in seconds" hidden>🎨 <span class="t">Templates</span></button>
       <button class="ed-btn sm outline" id="export" type="button" title="Mix and export the film">⤓ <span class="t">Export</span></button>
       <div class="ed-more">
         <button class="ed-btn ghost icon" id="more-btn" type="button" aria-label="More" aria-expanded="false" title="Aspect ratio, delete">⋯</button>
@@ -26,8 +31,10 @@
           <label class="ed-aspect" title="The film's shape"><span>Aspect</span><select id="aspect" aria-label="Aspect ratio"><option value="9:16">9:16</option><option value="16:9">16:9</option><option value="1:1">1:1</option><option value="2.39:1">2.39:1 cinema</option></select></label>
           <label class="ed-aspect" title="The model that draws every picture made automatically: characters, places, their views and shot pictures. Auto = the usual mix."><span>Pictures</span><select id="img-model" aria-label="Picture model"></select></label>
           <label class="ed-switch" title="The assistant draws characters first; their shot pictures, voices and videos wait until you choose each look"><input type="checkbox" id="wait-cast"> Wait for my character choices</label>
+          <button class="ed-btn sm ed-menu-act" id="draw-missing" type="button" title="Draw pictures: the missing character and place pictures, then a picture for every shot without one. No video is made.">🖼 Draw all missing pictures <b class="n" hidden></b></button>
+          <button class="ed-btn sm ed-menu-act" id="render-missing" type="button" title="Make videos: every shot that has a picture and no up-to-date clip">🎬 Make all missing videos <b class="n" hidden></b></button>
           <button class="ed-btn sm" id="lively-all" type="button" title="Every character keeps their voice but gets an expressive sample in their own attitude; their lines are voiced again">🎭 Livelier voices</button>
-          <button class="ed-btn sm" id="free-gpu" type="button" title="Unload every model the studio and the picture/video service hold, so the next job has the whole card">🧹 Free the GPU</button>
+          {% if user.is_admin %}<button class="ed-btn sm" id="free-gpu" type="button" title="Unload every model the studio and the picture/video service hold, so the next job has the whole card">🧹 Free the GPU</button>{% endif %}
           <button class="ed-btn sm danger" id="del-prod" type="button">🗑 Delete production</button>
         </div>
       </div>
@@ -71,7 +78,6 @@
         </div>
         <div class="ed-strip" id="strip"></div>
       </div>
-      <div id="v-assets" class="ed-assets" hidden></div>
       <div id="v-footage" class="ed-footage" hidden></div>
       <div class="ed-tl" id="tl">
         <div class="ed-tl-grip" id="tl-grip" title="Drag to resize the timeline" role="separator" aria-orientation="horizontal" aria-label="Resize timeline"></div>
@@ -125,13 +131,15 @@
 
 <nav class="ed-mtabs" id="mtabs" aria-label="Editor sections">
   <button type="button" data-m="story"><span>📖</span>Story</button>
-  <button type="button" data-m="stage"><span>🎬</span>Stage</button>
+  {# 2026-12-05: nav quick wins -- "Stage" is the desktop's Storyboard view: same name here #}
+  <button type="button" data-m="stage"><span>▦</span>Storyboard</button>
   <button type="button" data-m="timeline"><span>🎚</span>Timeline</button>
   <button type="button" data-m="shot"><span>✏️</span>Shot</button>
   <button type="button" data-m="agent"><span>✨</span>Agent</button>
 </nav>
 <div class="ed-pop" id="pop" hidden></div>
 <div class="ed-modal" id="modal" hidden><div class="ed-sheet" id="sheet"></div></div>
+<div class="tpl" id="tpl" hidden role="dialog" aria-modal="true" aria-labelledby="tpl-h"></div>
 <div class="ws-lb" id="lb" hidden><div class="in"></div></div>
 <div class="ed-toast" id="toast" hidden></div>
 {% endblock %}

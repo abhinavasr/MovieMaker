@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}Library · Story Studio{% endblock %}
+{% block body %}
+<div class="lib">
+<header class="lib-head">
+  <h1>Library</h1>
+  <p class="muted">Everything you've made or brought, for every production.</p>
+</header>
+
+<nav class="lib-tabs" aria-label="Library sections">
+  {% for key, label in tabs %}
+    <a href="/library?tab={{ key }}" {% if tab == key %}aria-current="page"{% endif %}>{{ label }}</a>
+  {% endfor %}
+</nav>
+
+{% if tab == "cast" %}
+  <div class="lib-bar">
+    <p class="muted">Characters, places, props, styles and voices. Productions can use any of them, so a character stays the same person across stories.</p>
+    <a class="btn primary" href="/library/cast">✎ Edit the cast</a>
+  </div>
+  {% for title, rows in [("In your Library", cast.mine), ("From your productions", cast.elsewhere)] %}
+    {% if rows %}
+    <h2 class="lib-h2">{{ title }} <span class="muted">{{ rows|length }}</span></h2>
+    <div class="lib-grid">
+      {% for r in rows %}
+      <article class="lib-card">
+        <div class="lib-thumb">{% if r.thumb %}<img src="{{ r.thumb }}" alt="{{ r.name }}" loading="lazy">{% else %}<span aria-hidden="true">{{ {"character":"🧑","location":"🏞","prop":"🧺","style":"🎨","voice":"🎙"}.get(r.kind, "•") }}</span>{% endif %}</div>
+        <div class="lib-meta">
+          <strong>{{ r.name }}</strong>
+          <span class="muted">{{ r.kind }}{% if r.voice %} · 🎙 voice{% endif %}</span>
+          {% if not r.in_library %}<span class="muted lib-from">in {{ r.production }}</span>{% endif %}
+        </div>
+      </article>
+      {% endfor %}
+    </div>
+    {% endif %}
+  {% endfor %}
+  {% if not cast.mine and not cast.elsewhere %}
+    <p class="lib-empty muted">No characters yet. Make them in a production, or <a href="/library/cast">start your cast here</a>.</p>
+  {% endif %}
+
+{% elif tab == "pictures" %}
+  <form class="lib-bar" method="get" action="/library" role="search">
+    <input type="hidden" name="tab" value="pictures">
+    <input class="lib-search" type="search" name="q" value="{{ pics.q }}" placeholder="Search your pictures by what they show" aria-label="Search pictures">
+    <button class="btn" type="submit">Search</button>
+    <span class="muted">{{ pics.total }} picture{{ "" if pics.total == 1 else "s" }}</span>
+  </form>
+  <div class="lib-grid pics">
+    {% for p in pics.rows %}
+    <a class="lib-card" href="{{ p.url }}" target="_blank" rel="noopener" title="{{ p.title }}">
+      <div class="lib-thumb"><img src="{{ p.url }}" alt="{{ p.title }}" loading="lazy"></div>
+      <div class="lib-meta"><span class="lib-clip">{{ p.title }}</span><span class="muted">{{ p.when }}{% if p.size %} · {{ p.size }}{% endif %}</span></div>
+    </a>
+    {% endfor %}
+  </div>
+  {% if not pics.rows %}<p class="lib-empty muted">{{ "Nothing matches that search." if pics.q else "No pictures yet." }}</p>{% endif %}
+  {% if pics.pages > 1 %}
+  <nav class="lib-pages" aria-label="Pages">
+    {% if pics.page > 0 %}<a class="btn tiny" href="/library?tab=pictures&q={{ pics.q|urlencode }}&page={{ pics.page - 1 }}">← Newer</a>{% endif %}
+    <span class="muted">Page {{ pics.page + 1 }} of {{ pics.pages }}</span>
+    {% if pics.page + 1 < pics.pages %}<a class="btn tiny" href="/library?tab=pictures&q={{ pics.q|urlencode }}&page={{ pics.page + 1 }}">Older →</a>{% endif %}
+  </nav>
+  {% endif %}
+
+{% elif tab == "sounds" %}
+  <div class="lib-bar lib-make">
+    <a class="btn" href="/speech">🗣 Speak text</a>
+    <a class="btn" href="/music">🎵 Make music</a>
+    <a class="btn" href="/voices">🎙 Train your voice</a>
+  </div>
+  <h2 class="lib-h2">Your voices <span class="muted">{{ sounds.voices|length }}</span></h2>
+  {% if sounds.voices %}
+  <ul class="lib-list">
+    {% for v in sounds.voices %}<li><a href="/voices/{{ v.id }}"><strong>{{ v.name }}</strong></a> <span class="muted">{{ v.status }} · {{ v.when }}</span></li>{% endfor %}
+  </ul>
+  {% else %}<p class="muted">You haven't trained a voice of your own. Characters get designed voices automatically.</p>{% endif %}
+  {% for title, rows in [("Songs", sounds.music), ("Speech", sounds.speech)] %}
+  <h2 class="lib-h2">{{ title }} <span class="muted">{{ rows|length }}</span></h2>
+  {% if rows %}
+  <ul class="lib-list audio">
+    {% for a in rows %}
+    <li><div class="lib-meta"><strong class="lib-clip">{{ a.title }}</strong><span class="muted">{{ a.sub }} · {{ a.when }}</span></div>
+        <audio controls preload="none" src="{{ a.url }}"></audio></li>
+    {% endfor %}
+  </ul>
+  {% else %}<p class="muted">None yet.</p>{% endif %}
+  {% endfor %}
+
+{% elif tab == "footage" %}
+  <p class="muted lib-bar">Your own videos and photos, in the productions you added them to. Add new footage on a production's Footage view.</p>
+  <div class="lib-grid">
+    {% for m in footage %}
+    <a class="lib-card" href="{{ m.href }}">
+      <div class="lib-thumb">{% if m.thumb %}<img src="{{ m.thumb }}" alt="{{ m.name }}" loading="lazy">{% else %}<span aria-hidden="true">{{ "🎞" if m.kind == "video" else "🖼" }}</span>{% endif %}</div>
+      <div class="lib-meta"><span class="lib-clip">{{ m.name }}</span><span class="muted">{{ m.production }} · {{ m.when }}</span></div>
+    </a>
+    {% endfor %}
+  </div>
+  {% if not footage %}<p class="lib-empty muted">No footage yet. Start a production with “From my footage”.</p>{% endif %}
+
+{% else %}
+  <ul class="lib-list">
+    {% for p in podcasts %}
+    <li><div class="lib-meta"><strong>{{ p.title }}</strong><span class="muted">{{ p.status }}{% if p.message and p.status != "done" %} · {{ p.message }}{% endif %} · {{ p.when }}</span></div>
+      <span class="lib-links">{% if p.href %}<a class="btn tiny" href="{{ p.href }}">Open</a>{% endif %}<a class="btn tiny" href="{{ p.log }}">Research &amp; script</a></span></li>
+    {% endfor %}
+  </ul>
+  {% if not podcasts %}<p class="lib-empty muted">No podcasts yet. Start one from Projects → Podcast.</p>{% endif %}
+{% endif %}
+</div>
+{% endblock %}

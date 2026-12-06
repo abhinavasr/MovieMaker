@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% block title %}{{ p.title }} · Story Studio{% endblock %}
 {% block body %}
-<a class="back" href="/studio">← Projects</a>
+<a class="back" href="/edit">← Projects</a>
 <h1>{{ p.title }}</h1>
 {% if p.mode == 'storyboard' %}<p><a class="btn primary" href="/edit/{{ p.id }}">Open in the editor →</a>
   <span class="muted">scenes, shots, characters, voices, music and the mix, with the assistant</span></p>{% endif %}

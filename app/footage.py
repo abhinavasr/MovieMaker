@@ -29,6 +29,7 @@ highlight detectors; all published systems plan from text descriptions, not by w
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -43,7 +44,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
-from app import auth, cutkinds, db, geo
+from app import auth, cutkinds, db, geo, vtemplates
 from app.config import cfg
 
 log = logging.getLogger("studio.footage")
@@ -1084,8 +1085,9 @@ def start_cut(project, user: auth.User, settings: dict) -> dict:
     kind = settings.get("kind") if settings.get("kind") in cutkinds.KINDS else "montage"
     s["kind"] = kind
     s["answers"] = cutkinds.clean_answers(kind, settings.get("answers"))
-    theme = str(settings.get("theme") or "auto")
-    s["theme_choice"] = theme if theme in cutkinds.THEMES else "auto"
+    theme = str(settings.get("theme") or settings.get("template") or "auto")
+    tdata = template_for(user, theme) if theme != "auto" else None
+    s["theme_choice"] = theme if tdata else "auto"
     length = settings.get("length", "auto")
     try:
         s["length"] = length if length in ("song", "auto") else max(5, min(600, int(float(length))))
@@ -1127,6 +1129,8 @@ def start_cut(project, user: auth.User, settings: dict) -> dict:
     s["keep_sound"] = bool(settings.get("keep_sound", mkind == "none"))
     s["theme"] = (s["theme_choice"] if s["theme_choice"] != "auto" else
                   cutkinds.auto_theme(kind, s["brief"], s["pace"] if s["pace"] != "auto" else None))
+    s["template"] = tdata or vtemplates.BUILTIN.get(s["theme"]) or vtemplates.BUILTIN["natural"]
+    s["sfx"] = bool(settings.get("sfx", True))
     s["seed"] = int(settings.get("seed") or random.randint(1, 10 ** 6))
     if settings.get("aspect"):
         from app import editor
@@ -1592,9 +1596,11 @@ def _apply(pid: str, cut: dict, laid: list[dict], parts: list[dict], music: tupl
     th = cutkinds.theme_of(s)
     old_assets = [r["asset_id"] for r in db.query("SELECT asset_id FROM shots WHERE project_id=?", (pid,))
                   if r["asset_id"]]
-    for r in db.query("SELECT clip_path FROM shots WHERE project_id=?", (pid,)):
-        if r["clip_path"] and "/footage_" in r["clip_path"]:
-            Path(r["clip_path"]).unlink(missing_ok=True)
+    for r in db.query("SELECT id FROM shots WHERE project_id=?", (pid,)):
+        # every render of the old shots: each template tried, previews, caption scripts
+        for d in (cfg.outputs_dir / pid, cfg.outputs_dir / pid / "tpreview"):
+            for f in d.glob(f"footage_{r['id']}*") if d.exists() else []:
+                f.unlink(missing_ok=True)
     db.run("DELETE FROM shots WHERE project_id=?", (pid,))
     db.run("DELETE FROM prod_scenes WHERE project_id=?", (pid,))
     for a in old_assets:
@@ -1784,6 +1790,8 @@ async def _run_structured(pid: str, cut: dict, items: list[dict], music: tuple) 
         log.info("%s cut for %s: repaired %s", kind, pid, "; ".join(fixes))
     if clip_id:
         _save_cut(pid, music_clip=clip_id)
+    _save_cut(pid, beats=[round(b, 3) for b in beats if b < film][:2000], **_music_map(analysis, film))
+    apply_template(pid, s.get("template") or vtemplates.BUILTIN.get(s.get("theme")) or vtemplates.BUILTIN["natural"])
     _save_cut(pid, status="done", stage="Done", summary=summary, note=note, film_s=round(film, 2),
               beats=[round(b, 3) for b in beats if b < film][:2000], parts=[{k: p[k] for k in ("name", "start", "end", "energy")} for p in parts],
               title=title, fixes=fixes)
@@ -1876,6 +1884,8 @@ async def _run_cut(pid: str) -> None:
                    + (f", cut on the beat of {analysis.get('bpm', 0):.0f} BPM music" if analysis else ""))
         if music[2]:
             _save_cut(pid, music_clip=music[2])
+        _save_cut(pid, beats=[round(b, 3) for b in beats][:2000], **_music_map(analysis, film))
+        apply_template(pid, s.get("template") or vtemplates.BUILTIN.get(s.get("theme")) or vtemplates.BUILTIN["natural"])
         _save_cut(pid, status="done", stage="Done", summary=summary, note=note, film_s=round(film, 2),
                   beats=[round(b, 3) for b in beats][:2000], parts=parts, title=title)
         log.info("cut for %s: %s", pid, summary)
@@ -1904,21 +1914,29 @@ def has_footage(pid: str) -> bool:
 FONTS_DIR = Path(__file__).parent / "fonts"
 
 
-def _look_vf(pid: str, shot, o: dict, secs: float, W: int, H: int) -> tuple[str, Path | None]:
-    """The theme's grade, the shot's transitions and its text, as one filter tail (at W x H)."""
-    th = cutkinds.theme_of(_cut_state(pid).get("settings") or {})
+def _look_vf(pid: str, shot, o: dict, secs: float, W: int, H: int, t: dict | None = None,
+             fps: int = 24, tag: str = "") -> tuple[str, Path | None]:
+    """The template's grade, the shot's effects and transitions and its text, as one filter tail
+    (at W x H). Effects: vtemplates.shot_filters; text: cutkinds.ass_for_shot."""
+    t = t or _cut_template(pid)
+    th = vtemplates.theme_dict(t)
     f = []
     if th.get("grade"):
         f.append(th["grade"])
     if o.get("dim"):
         f.append(f"eq=brightness=-{min(0.5, float(o['dim'])) * 0.35:.3f}:saturation=0.85")
-    mv = cutkinds.motion_in_vf(o.get("tin"), W, H)
-    if mv:
-        f.append(mv)
-    tr = cutkinds.transition_vf(o.get("tin"), o.get("tout"), secs, float(o.get("fade_in") or 0),
-                                float(o.get("fade_out") or 0))
-    if tr:
-        f.append(tr)
+    fx = {"fx": o.get("fx") or [], "tin": o.get("tin", "cut"), "tout": o.get("tout", "cut")}
+    motion, timed, _ = vtemplates.shot_filters(fx, secs, W, H, t.get("overlays") or {}, fps)
+    if motion:
+        f.append(motion)
+    if timed:
+        f.append(timed)
+    fi, fo = float(o.get("fade_in") or 0), float(o.get("fade_out") or 0)
+    if fi:
+        f.append(f"fade=t=in:st=0:d={min(fi, secs / 2):.2f}")
+    if fo:
+        d = min(fo, secs / 2)
+        f.append(f"fade=t=out:st={max(0.0, secs - d):.3f}:d={d:.2f}")
     ass_path = None
     cap = o.get("caption") if (o.get("caption") or {}).get("text") else None
     subs = o.get("subs") if o.get("subs_on", True) else None
@@ -1931,39 +1949,50 @@ def _look_vf(pid: str, shot, o: dict, secs: float, W: int, H: int) -> tuple[str,
         else:
             script += extra.split("[Events]", 1)[1].split("\n", 2)[2]
     if script:
-        ass_path = cfg.outputs_dir / pid / f"footage_{shot['id']}.ass"
+        ass_path = cfg.outputs_dir / pid / f"footage_{shot['id']}{tag}.ass"
         ass_path.parent.mkdir(parents=True, exist_ok=True)
         ass_path.write_text(script, encoding="utf8")
         f.append(f"ass=filename='{ass_path}':fontsdir='{FONTS_DIR}'")
-    return ",".join(f), ass_path
+    return ",".join(x for x in f if x), ass_path
 
 
-def _conform(pid: str, shot, W: int, H: int) -> Path:
-    o = _jl(shot["opts"], {})
+def _conform(pid: str, shot, W: int, H: int, opts: dict | None = None, template: dict | None = None,
+             fps: int = 24, preview: bool = False) -> Path:
+    o = dict(opts if opts is not None else _jl(shot["opts"], {}))
     m = db.one("SELECT * FROM prod_media WHERE id=?", (o.get("media"),))
     if m is None:
         raise RuntimeError("the footage for this shot was removed")
+    t = template or _cut_template(pid)
     secs = max(0.3, float(shot["seconds"] or 1))
-    out = cfg.outputs_dir / pid / f"footage_{shot['id']}.mp4"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".part.mp4")
     fr = o.get("frame") or {}
     if fr.get("for") != f"{W}x{H}" and not fr.get("mine"):
         # Made for another shape (or before framing existed): decide again for this one.
         it = next((x for x in catalogue(pid) if x["id"] == o.get("item")), None)
         fr = {**framing(it or {}, W, H, (_cut_state(pid).get("settings") or {}).get("kind")), "for": f"{W}x{H}"}
         o["frame"] = fr
-        db.run("UPDATE shots SET opts=? WHERE id=?", (json.dumps(o), shot["id"]))
-    look, ass_path = _look_vf(pid, shot, o, secs, W, H)
+        if opts is None and not preview:
+            db.run("UPDATE shots SET opts=?, seconds=seconds WHERE id=?", (json.dumps(o), shot["id"]))
+    # Each shot's render is kept per template (and per everything else that shows), so trying a
+    # template again, or going back to the last one, costs nothing.
+    key = _render_key(o, t, W, H, fps)
+    d = cfg.outputs_dir / pid / ("tpreview" if preview else "")
+    d.mkdir(parents=True, exist_ok=True)
+    out = d / f"footage_{shot['id']}_{key}.mp4"
+    if out.exists() and out.stat().st_size > 1000:
+        return out
+    tmp = out.with_suffix(".part.mp4")
+    look, ass_path = _look_vf(pid, shot, o, secs, W, H, t, fps, tag=f"_{key}")
     look = ("," + look) if look else ""
+    enc = (["-c:v", "libx264", "-preset", "ultrafast", "-crf", "30"] if preview else
+           ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"])
     if shot["make"] == "photo":
-        frames = max(2, int(round(secs * 24)))
+        frames = max(2, int(round(secs * fps)))
         move = o.get("move") or "in"
         z = {"in": f"1+0.12*on/{frames}", "out": f"1.12-0.12*on/{frames}"}.get(move, "1.08")
         x = {"left": f"(iw-iw/zoom)*(1-on/{frames})", "right": f"(iw-iw/zoom)*on/{frames}"}.get(
             move, "(iw-iw/zoom)/2")
         vf = (f"{_vf_frame(fr, W * 2, H * 2)},"
-              f"zoompan=z='{z}':x='{x}':y='(ih-ih/zoom)/2':d={frames}:s={W}x{H}:fps=24,setsar=1"
+              f"zoompan=z='{z}':x='{x}':y='(ih-ih/zoom)/2':d={frames}:s={W}x{H}:fps={fps},setsar=1"
               f"{look},format=yuv420p")
         cmd = ["ffmpeg", "-y", "-v", "error", "-i", m["proxy"] or m["path"], "-f", "lavfi", "-t",
                f"{secs:.3f}", "-i", "anullsrc=r=48000:cl=stereo", "-filter_complex", f"[0:v]{vf}[v]",
@@ -1972,18 +2001,38 @@ def _conform(pid: str, shot, W: int, H: int) -> Path:
         info = _jl(m["info"], {})
         start = max(0.0, float(o.get("in") or 0))
         speed = max(1.0, min(8.0, float(o.get("speed") or 1.0)))
-        src = secs * speed
-        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{src:.3f}", "-i", m["path"]]
-        # Sped-up shots are silent: sped-up sound is chipmunk noise (and never speech).
-        silent = not info.get("audio") or speed > 1.01
+        fxd = {"fx": o.get("fx") or []}
+        _, _, freeze = vtemplates.shot_filters(fxd, secs, W, H, {}, fps)
+        # Speed ramp (Velocity): slow, then racing into the cut. Needs more footage than the shot
+        # lasts; without it the shot plays as it is.
+        ramp = vtemplates.ramp_plan(fxd) and speed == 1.0
+        src_ramp = secs * (0.65 * 0.7 + 0.35 * 2.4)
+        if ramp:
+            it = next((x for x in catalogue(pid) if x["id"] == o.get("item")), None)
+            room = ((it or {}).get("take_to") or (it or {}).get("to") or 0) - start
+            ramp = room >= src_ramp and not o.get("talk")
+        play = secs - freeze
+        src = src_ramp if ramp else play * speed
+        cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{src:.3f}", "-i",
+               m["proxy"] if preview and m["proxy"] else m["path"]]
+        silent = not info.get("audio") or speed > 1.01 or ramp
         if silent:
             cmd += ["-f", "lavfi", "-t", f"{secs:.3f}", "-i", "anullsrc=r=48000:cl=stereo"]
-        sp = f"setpts=(PTS-STARTPTS)/{speed:.4f}," if speed > 1.01 else ""
-        vf = f"{_tone(info)}{sp}{_vf_frame(fr, W, H)},fps=24{look},format=yuv420p"
-        cmd += ["-filter_complex", f"[0:v]{vf}[v]", "-map", "[v]",
+        tone = "" if preview else _tone(info)
+        if ramp:
+            a1 = secs * 0.65 * 0.7
+            head = (f"[0:v]{tone}split[ra][rb];[ra]trim=0:{a1:.3f},setpts=(PTS-STARTPTS)/0.7[r1];"
+                    f"[rb]trim={a1:.3f}:{src_ramp:.3f},setpts=(PTS-STARTPTS)/2.4[r2];[r1][r2]concat=n=2:v=1:a=0,")
+        else:
+            sp = f"setpts=(PTS-STARTPTS)/{speed:.4f}," if speed > 1.01 else ""
+            head = f"[0:v]{tone}{sp}"
+        hold = f",tpad=stop_mode=clone:stop_duration={freeze:.3f}" if freeze > 0 else ""
+        vf = f"{head}{_vf_frame(fr, W, H)},fps={fps}{hold}{look},format=yuv420p"
+        cmd += ["-filter_complex", f"{vf}[v]", "-map", "[v]",
                 "-map", "1:a" if silent else "0:a", "-c:a", "aac", "-ar", "48000", "-ac", "2"]
-    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-movflags", "+faststart",
-            "-t", f"{secs:.3f}", str(tmp)]
+        if freeze > 0 and not silent:
+            cmd += ["-af", f"apad=pad_dur={freeze:.3f}"]
+    cmd += [*enc, "-movflags", "+faststart", "-t", f"{secs:.3f}", str(tmp)]
     r = _run(cmd, 900)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.decode(errors="replace")[-400:])
@@ -2106,60 +2155,25 @@ def set_source(project, shot_id: str, b: dict) -> None:
     editor._touch(pid)
 
 
-def set_look(project, theme: str) -> dict:
-    """Change the look of a finished cut -- colour, fonts, transitions, opening/ending -- without
-    planning it again (the research: Apple and Magisto let people swap the look on the finished
-    video). The shots are rendered again on the CPU; the moments and the music stay."""
-    from app import editor
+def set_look(project, theme: str, user=None, sfx: bool | None = None) -> dict:
+    """Put a template (a built-in look, the person's own or a shared one) on a finished cut
+    without re-cutting: same moments, same music; the shots are rendered again on the CPU
+    (instantly for a template tried before)."""
     pid = project["id"]
-    if theme not in cutkinds.THEMES:
-        raise HTTPException(400, "unknown look; one of " + ", ".join(cutkinds.THEME_ORDER))
     cut = _cut_state(pid)
     if not cut.get("settings"):
         raise HTTPException(400, "make the cut first")
     if cut.get("status") in ("queued", "music", "watching", "planning", "applying"):
-        raise HTTPException(409, "a cut is being made; change the look when it is done")
-    st = {**cut["settings"], "theme": theme, "theme_choice": theme}
-    _save_cut(pid, settings=st)
-    th = cutkinds.theme_of(st)
-    shots = [r for r in editor.ordered_shots(pid) if r["make"] in FOOTAGE_MAKES]
-    fade_in, fade_out = th.get("fade", (0.0, 0.6))
-    for k, r in enumerate(shots):
-        o = _jl(r["opts"], {})
-        new_part = k > 0 and shots[k - 1]["scene_id"] != r["scene_id"]
-        tin = th.get("part_tin", "cut") if new_part else th.get("tin", "cut")
-        if o.get("talk") and tin in ("zoom", "whip"):
-            tin = "cut"
-        o.pop("tin", None)
-        o.pop("tout", None)
-        if tin != "cut":
-            o["tin"] = tin
-        o["_tin"] = tin
-        o.pop("fade_in", None)
-        if k == 0 and fade_in:
-            o["fade_in"] = fade_in
-        if k == len(shots) - 1:
-            o["fade_out"] = max(fade_out, 1.2 if o.get("fade_out", 0) >= 1.2 else 0.0) or None
-            if not o["fade_out"]:
-                o.pop("fade_out")
-        if th.get("datestamp"):
-            it = next((x for x in catalogue(pid) if x["id"] == o.get("item")), None)
-            if it and it.get("taken"):
-                from datetime import datetime
-                o["stamp"] = datetime.fromisoformat(it["taken"]).strftime("%b %d %Y").upper()
-        else:
-            o.pop("stamp", None)
-        r_opts = o
-        shots[k] = {**dict(r), "opts": json.dumps(r_opts)}
-    for k, r in enumerate(shots):
-        o = _jl(r["opts"], {})
-        nxt = _jl(shots[k + 1]["opts"], {}).get("_tin") if k + 1 < len(shots) else None
-        if nxt in ("dip", "flash_soft"):
-            o["tout"] = nxt
-        o.pop("_tin", None)
-        db.run("UPDATE shots SET opts=?, status='pending' WHERE id=?", (json.dumps(o), r["id"]))
-    editor._touch(pid)
-    return {"theme": theme, "name": th["name"], "shots": len(shots)}
+        raise HTTPException(409, "a cut is being made; change the template when it is done")
+    if user is None:
+        from app import agent
+        user = agent.load_user(project["user_id"])
+    t = template_for(user, theme)
+    if t is None:
+        raise HTTPException(400, "unknown template; see the templates list")
+    out = apply_template(pid, t, sfx)
+    return {"theme": t.get("id"), "name": t.get("name"), "shots": out["shots"],
+            "effects_kept": out["report"].get("kept"), "sound_effects": out["report"].get("sfx")}
 
 
 def alternatives(pid: str, shot_id: str, n: int = 8) -> list[dict]:
@@ -2174,6 +2188,414 @@ def alternatives(pid: str, shot_id: str, n: int = 8) -> list[dict]:
     return [{"id": x["id"], "what": x.get("what") or x["name"], "score": x["score"], "kind": x["kind"],
              "seconds": x["seconds"], "fits": x["kind"] == "photo" or x["seconds"] >= secs - 0.05,
              "thumb": f"/api/editor/{pid}/media/{x['media']}/moment/{x['id']}.jpg"} for x in out[:n]]
+
+
+# =========================================================================== templates (2026-12-01)
+# A template is the style layer over a finished cut (app/vtemplates.py): applying one rewrites
+# each footage shot's effects and transitions and the sound-effect clips, then the shots are
+# rendered again on the CPU. Each shot's render is cached per template, so going back to a
+# template tried before is instant. Nothing here touches the GPU.
+
+def template_for(user, key: str) -> dict | None:
+    """A built-in, the person's own, or a shared template -- as clean data."""
+    if key in vtemplates.BUILTIN:
+        return vtemplates.BUILTIN[key]
+    r = db.one("SELECT * FROM vtemplates WHERE id=? AND (user_id=? OR shared=1)",
+               (key, user.id if user else ""))
+    if r is None:
+        return None
+    t = _jl(r["data"], {})
+    t["id"] = r["id"]
+    return t
+
+
+def _music_map(analysis: dict | None, film: float) -> dict:
+    """The music's parts with their energy, and its downbeats, inside the film (film time)."""
+    if not analysis:
+        return {"sections": [], "downbeats": []}
+    secs = [{"start": round(float(x["start"]), 3), "end": round(min(float(x["end"]), film), 3),
+             "energy": round(float(x.get("energy", 0.5)), 3)}
+            for x in analysis.get("sections") or [] if float(x["start"]) < film]
+    downs = [round(float(b), 3) for b in analysis.get("downbeats") or [] if 0 < float(b) < film]
+    return {"sections": secs, "downbeats": downs[:2000]}
+
+
+async def ensure_music_map(pid: str) -> None:
+    """Cuts made before templates existed: find the music's parts once (CPU, a second)."""
+    cut = _cut_state(pid)
+    if cut.get("sections") is not None or not cut.get("beats"):
+        return
+    c = db.one("SELECT path, trim_s, duration_s FROM prod_clips WHERE project_id=? AND track='music' AND "
+               "status='ready' AND path IS NOT NULL ORDER BY start_s LIMIT 1", (pid,))
+    if c is None or not Path(c["path"]).exists():
+        _save_cut(pid, sections=[], downbeats=[])
+        return
+    try:
+        a = await _analyse_music_file(c["path"])
+        off = float(c["trim_s"] or 0)
+        shifted = {"sections": [{**x, "start": x["start"] - off, "end": x["end"] - off}
+                                for x in a.get("sections") or [] if x["end"] - off > 0],
+                   "downbeats": [b - off for b in a.get("downbeats") or [] if b - off > 0]}
+        _save_cut(pid, **_music_map(shifted, float(cut.get("film_s") or c["duration_s"] or 0)))
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("music map for %s: %s", pid, exc)
+        _save_cut(pid, sections=[], downbeats=[])
+
+
+def _cut_shots(pid: str) -> list:
+    from app import editor
+    return [r for r in editor.ordered_shots(pid) if r["make"] in FOOTAGE_MAKES]
+
+
+def _shot_line(rows: list) -> list[dict]:
+    out, t = [], 0.0
+    for r in rows:
+        o = _jl(r["opts"], {})
+        out.append({"id": r["id"], "start": round(t, 3), "seconds": float(r["seconds"] or 0),
+                    "talk": bool(o.get("talk")), "scene": r["scene_id"]})
+        t += float(r["seconds"] or 0)
+    return out
+
+
+def _plan_for(pid: str, t: dict, rows: list) -> tuple[dict, list, dict]:
+    cut = _cut_state(pid)
+    line = _shot_line(rows)
+    return vtemplates.expand(t, line, list(cut.get("beats") or []), list(cut.get("downbeats") or []),
+                             [dict(x) for x in cut.get("sections") or []])
+
+
+def _fx_opts(o: dict, p: dict, t: dict, k: int, n: int, it: dict | None) -> dict:
+    """A shot's opts with the template's effects (and nothing left from the last template)."""
+    o = dict(o)
+    for key in ("fx", "tin", "tout", "fade_in", "fade_out", "stamp"):
+        o.pop(key, None)
+    if p.get("fx"):
+        o["fx"] = p["fx"]
+    if p.get("tin", "cut") != "cut":
+        o["tin"] = p["tin"]
+    if p.get("tout", "cut") != "cut":
+        o["tout"] = p["tout"]
+    fi, fo = (t.get("fade") or [0, 0.6])[:2]
+    if k == 0 and fi:
+        o["fade_in"] = fi
+    if k == n - 1 and fo:
+        o["fade_out"] = fo
+    if (t.get("overlays") or {}).get("datestamp") and it and it.get("taken"):
+        from datetime import datetime
+        try:
+            o["stamp"] = datetime.fromisoformat(it["taken"]).strftime("%b %d %Y").upper()
+        except ValueError:
+            pass
+    return o
+
+
+def apply_template(pid: str, t: dict, sfx: bool | None = None) -> dict:
+    """Put a template on the cut: effects into each shot, sound effects onto the timeline."""
+    from app import editor
+    t, _ = vtemplates.clean(t, keep_id=True)
+    rows = _cut_shots(pid)
+    if not rows:
+        raise HTTPException(400, "make the cut first")
+    plan, effects, report = _plan_for(pid, t, rows)
+    items = {x["id"]: x for x in catalogue(pid)}
+    for k, r in enumerate(rows):
+        o = _jl(r["opts"], {})
+        new = _fx_opts(o, plan.get(r["id"]) or {}, t, k, len(rows), items.get(o.get("item")))
+        if new != o:
+            db.run("UPDATE shots SET opts=?, status='pending' WHERE id=?", (json.dumps(new), r["id"]))
+    cut = _cut_state(pid)
+    st = dict(cut.get("settings") or {})
+    use_sfx = st.get("sfx", True) if sfx is None else bool(sfx)
+    # Sound effects: our own small set (vtemplates.SFX), as clips on the ambience lane so the
+    # person sees, moves or mutes them like any other sound.
+    for c in db.query("SELECT id FROM prod_clips WHERE project_id=? AND name LIKE '✦ %'", (pid,)):
+        db.run("DELETE FROM prod_clips WHERE id=?", (c["id"],))
+    if use_sfx and t.get("sfx"):
+        base = cfg.outputs_dir / "_sfx"
+        for e in effects:
+            path = vtemplates.sfx_path(base, e["name"])
+            if path is None:
+                continue
+            secs = vtemplates.SFX[e["name"]][0]
+            cid = editor._insert_clip(pid, "ambience", name=f"✦ {e['name']}", source_kind="upload",
+                                      path=str(path), start_s=float(e["at"]), duration_s=secs, source_s=secs)
+            db.run("UPDATE prod_clips SET gain_db=? WHERE id=?", ({"hit": -6, "whoosh": -9, "zap": -12}.get(e["name"], -9), cid))
+    st.update(template=t, theme=t.get("id") or "custom", theme_choice=t.get("id") or "custom", sfx=use_sfx)
+    _save_cut(pid, settings=st, template_report=report)
+    editor._touch(pid)
+    return {"template": t.get("id"), "name": t.get("name"), "shots": len(rows), "report": report}
+
+
+def _render_key(o: dict, t: dict, W: int, H: int, fps: int) -> str:
+    keep = {k: o.get(k) for k in ("media", "in", "out", "speed", "move", "frame", "caption", "subs", "subs_on",
+                                  "fx", "tin", "tout", "fade_in", "fade_out", "stamp", "dim")}
+    return hashlib.sha1(json.dumps([keep, vtemplates.digest(t), W, H, fps], sort_keys=True,
+                                   default=str).encode()).hexdigest()[:12]
+
+
+def _cut_template(pid: str) -> dict:
+    st = _cut_state(pid).get("settings") or {}
+    if isinstance(st.get("template"), dict):
+        return st["template"]
+    return vtemplates.BUILTIN.get(st.get("theme") or "", vtemplates.BUILTIN["natural"])
+
+
+# ---- previews: the person's own cut in a template, small and fast, before choosing it
+
+_previews: dict[str, dict] = {}
+
+
+def _preview_dir(pid: str) -> Path:
+    d = cfg.outputs_dir / pid / "tpreview"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _render_preview(pid: str, t: dict, key: str) -> None:
+    import concurrent.futures as cf
+    project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
+    W, H = export_size(db.params_of(project))
+    w, h = (W // 3) // 2 * 2, (H // 3) // 2 * 2
+    rows = _cut_shots(pid)
+    plan, effects, report = _plan_for(pid, t, rows)
+    items = {x["id"]: x for x in catalogue(pid)}
+    st = _previews[key]
+    st["total"] = len(rows)
+    outs = [None] * len(rows)
+
+    def one(k):
+        r = rows[k]
+        o = _fx_opts(_jl(r["opts"], {}), plan.get(r["id"]) or {}, t, k, len(rows), items.get(_jl(r["opts"], {}).get("item")))
+        outs[k] = _conform(pid, r, w, h, opts=o, template=t, fps=15, preview=True)
+        st["done"] = st.get("done", 0) + 1
+
+    with cf.ThreadPoolExecutor(max_workers=4) as ex:
+        list(ex.map(one, range(len(rows))))
+    d = _preview_dir(pid)
+    lst = d / f"{key}.txt"
+    lst.write_text("".join(f"file '{p}'\n" for p in outs))
+    film = sum(float(r["seconds"] or 0) for r in rows)
+    out = d / f"{key}.mp4"
+    music = db.one("SELECT path, trim_s FROM prod_clips WHERE project_id=? AND track='music' AND status='ready' "
+                   "AND path IS NOT NULL ORDER BY start_s LIMIT 1", (pid,))
+    cmd = ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(lst)]
+    filters, n = [], 1
+    if music and Path(music["path"]).exists():
+        cmd += ["-ss", f"{float(music['trim_s'] or 0):.3f}", "-i", music["path"]]
+        filters.append(f"[{n}:a]atrim=duration={film:.3f},afade=t=out:st={max(0, film - 1.2):.3f}:d=1.2[m]")
+        n += 1
+    labs = ["[m]"] if filters else []
+    if t.get("sfx") and (_cut_state(pid).get("settings") or {}).get("sfx", True):
+        for e in effects[:40]:
+            p = vtemplates.sfx_path(cfg.outputs_dir / "_sfx", e["name"])
+            if p is None:
+                continue
+            cmd += ["-i", str(p)]
+            g = {"hit": 0.5, "whoosh": 0.35, "zap": 0.25}.get(e["name"], 0.35)
+            filters.append(f"[{n}:a]volume={g},adelay={int(e['at'] * 1000)}:all=1[s{n}]")
+            labs.append(f"[s{n}]")
+            n += 1
+    if labs:
+        filters.append("".join(labs) + f"amix=inputs={len(labs)}:normalize=0:duration=longest,atrim=duration={film:.3f}[a]")
+        cmd += ["-filter_complex", ";".join(filters), "-map", "0:v", "-map", "[a]", "-c:a", "aac", "-b:a", "96k"]
+    cmd += ["-c:v", "copy", "-movflags", "+faststart", "-t", f"{film:.3f}", str(out)]
+    r = _run(cmd, 600)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode(errors="replace")[-300:])
+    st.update(status="ready", url=f"/api/editor/{pid}/templates/preview/{key}.mp4", report=report)
+
+
+def start_preview(project, user, key: str | None = None, data: dict | None = None) -> dict:
+    pid = project["id"]
+    if not _cut_shots(pid):
+        raise HTTPException(400, "make the cut first")
+    t = template_for(user, key) if key else None
+    if t is None and isinstance(data, dict):
+        t, _ = vtemplates.clean(data)
+    if t is None:
+        raise HTTPException(404, "no such template")
+    rows = _cut_shots(pid)
+    plan, effects, _ = _plan_for(pid, t, rows)      # what will actually happen, not just the recipe
+    pkey = hashlib.sha1(json.dumps([pid, vtemplates.digest(t), plan, effects,
+                                    [(r["id"], r["opts"], r["seconds"]) for r in rows],
+                                    (_cut_state(pid).get("settings") or {}).get("sfx", True)],
+                                   sort_keys=True, default=str).encode()).hexdigest()[:14]
+    cur = _previews.get(pkey)
+    if cur and cur["status"] in ("rendering", "ready") and (cur["status"] != "ready" or
+                                                             (_preview_dir(pid) / f"{pkey}.mp4").exists()):
+        return {"key": pkey, **{k: cur.get(k) for k in ("status", "url", "done", "total")}}
+    _previews[pkey] = {"status": "rendering", "done": 0, "total": 0, "pid": pid}
+
+    async def go():
+        try:
+            await ensure_music_map(pid)
+            await asyncio.to_thread(_render_preview, pid, t, pkey)
+        except Exception as exc:                               # noqa: BLE001
+            log.warning("template preview %s failed: %s", pkey, exc)
+            _previews[pkey].update(status="failed", error=str(exc)[:200])
+    _spawn(go())
+    return {"key": pkey, "status": "rendering", "done": 0, "total": 0}
+
+
+# ---- the gallery
+
+def gallery(pid: str | None, user) -> dict:
+    cur = _cut_template(pid) if pid else None
+    def card(t, where):
+        return {"id": t.get("id"), "name": t.get("name"), "tagline": t.get("tagline"), "family": t.get("family"),
+                "chips": vtemplates.effect_chips(t), "tags": t.get("tags") or [], "where": where,
+                "accent": (t.get("text") or {}).get("accent", "FFFFFF"), "grade": t.get("grade"),
+                "in_use": bool(cur and cur.get("id") and cur.get("id") == t.get("id"))}
+    groups = [{"name": name, "items": [card(vtemplates.BUILTIN[k], "builtin") for k in
+                                       [x["id"] for x in vtemplates.BUILTINS if x["id"] in ids]]}
+              for name, ids in vtemplates.GROUPS]
+    mine = [card({**_jl(r["data"], {}), "id": r["id"], "shared": r["shared"]}, "mine")
+            for r in db.query("SELECT * FROM vtemplates WHERE user_id=? ORDER BY created_at DESC LIMIT 60",
+                              (user.id,))]
+    for m, r in zip(mine, db.query("SELECT shared, source FROM vtemplates WHERE user_id=? ORDER BY created_at DESC "
+                                   "LIMIT 60", (user.id,))):
+        m["shared"], m["source"] = bool(r["shared"]), r["source"]
+    shared = [card({**_jl(r["data"], {}), "id": r["id"]}, "shared")
+              for r in db.query("SELECT * FROM vtemplates WHERE shared=1 AND user_id!=? ORDER BY updated_at DESC "
+                                "LIMIT 60", (user.id,))]
+    st = (_cut_state(pid).get("settings") or {}) if pid else {}
+    return {"groups": groups, "mine": mine, "shared": shared, "is_admin": bool(getattr(user, "is_admin", False)),
+            "current": ({"id": cur.get("id"), "name": cur.get("name")} if cur else None),
+            "sfx": st.get("sfx", True), "has_cut": bool(pid and _cut_shots(pid)),
+            "jobs": [{k: v for k, v in j.items() if k != "pid"} for j in _designs.values()
+                     if j.get("pid") == pid and j.get("status") == "designing"] if pid else []}
+
+
+def save_template(user, t: dict, source: str, parent: str | None = None) -> dict:
+    t, fixes = vtemplates.clean(t)
+    tid = db.new_id("vt")
+    now = db.now()
+    t["id"] = tid
+    t["builtin"] = False
+    db.run("INSERT INTO vtemplates (id, user_id, name, data, shared, parent, source, created_at, updated_at) "
+           "VALUES (?,?,?,?,0,?,?,?,?)", (tid, user.id, t["name"], json.dumps(t), parent, source, now, now))
+    return {**t, "fixes": fixes}
+
+
+# Quick tweaks: instant and free (no model), the common wishes as one tap.
+TWEAKS = {
+    "calmer": "Calmer", "punchier": "Punchier", "fewer": "Fewer effects", "colour": "More colour",
+    "retro": "More retro", "clean": "Cleaner text",
+}
+
+
+def tweak(user, key: str, how: str) -> dict:
+    t = template_for(user, key)
+    if t is None:
+        raise HTTPException(404, "no such template")
+    t = json.loads(json.dumps(t))
+    rules = t.get("rules") or []
+    if how == "calmer":
+        for r in rules:
+            r["strength"] = round(max(0.1, r["strength"] * 0.6), 2)
+            r["every"] = min(8, r["every"] * 2)
+        rules[:] = [r for r in rules if r["do"] not in ("strobe", "shake", "zap") or r["on"] == "drop"]
+        t["transitions"] = {k: ("cut" if v in ("glitch", "whip_left", "whip_right", "flash", "shake") and k != "drop" else v)
+                            for k, v in (t.get("transitions") or {}).items()}
+    elif how == "punchier":
+        for r in rules:
+            r["strength"] = round(min(1.0, r["strength"] * 1.35 + 0.1), 2)
+        fam = t.get("family")
+        if fam in vtemplates.ACCENTS["punch"][1] and not any(r["do"] == "punch" and r["on"] == "downbeat" for r in rules):
+            rules.append({"on": "downbeat", "do": "punch", "energy": "mid", "every": 2, "strength": 0.6})
+        tr = t.setdefault("transitions", {})
+        if tr.get("drop", "cut") == "cut":
+            tr["drop"] = "flash" if fam in ("punchy", "playful", "glitch") else "punch"
+    elif how == "fewer":
+        for r in rules:
+            r["every"] = min(8, r["every"] * 2)
+        t["rules"] = rules[:2]
+        ov = t.setdefault("overlays", {})
+        ov["glow"] = 0
+        ov["grain"] = min(ov.get("grain", 0), 0.3)
+    elif how == "colour":
+        t["grade"] = {"natural": "vivid", "clean": "vivid", "faded": "warm_film", "bw": "teal_orange",
+                      "soft_pastel": "bright_pop", "chill": "bright_pop", "cold": "neon"}.get(t.get("grade"), "bright_pop")
+    elif how == "retro":
+        ov = t.setdefault("overlays", {})
+        ov.update(grain=max(0.5, ov.get("grain", 0)), vignette=max(0.4, ov.get("vignette", 0)), datestamp=True)
+        t["grade"] = "warm_film" if t.get("grade") not in ("bw", "sepia") else t["grade"]
+    elif how == "clean":
+        t.setdefault("text", {}).update(font="Poppins SemiBold", title_font="Poppins ExtraBold", anim="fade")
+    else:
+        raise HTTPException(400, "unknown tweak")
+    t["name"] = f"{t.get('name', 'Template')} · {TWEAKS[how].lower()}"[:40]
+    t["version"] = int(t.get("version") or 1) + 1
+    return save_template(user, t, "tweak", parent=key)
+
+
+# ---- the designer: the person's thinking model writes new templates (a GPU turn of ~1 minute)
+
+_designs: dict[str, dict] = {}
+
+
+async def _design(job: str, pid: str | None, user, vibe: str, trend: str, base: dict | None, n: int) -> None:
+    from app import agent, editor
+    j = _designs[job]
+    try:
+        tags, kind, brief, line, sections = [], "montage", "", [], []
+        if pid and _cut_shots(pid):
+            await ensure_music_map(pid)
+            st = _cut_state(pid).get("settings") or {}
+            kind, brief = st.get("kind", "montage"), st.get("brief") or ""
+            line = _shot_line(_cut_shots(pid))
+            sections = _cut_state(pid).get("sections") or []
+            for x in catalogue(pid):
+                for g in (x.get("tags") or []) + (x.get("roles") or []):
+                    if g not in tags:
+                        tags.append(g)
+        ask = [vtemplates.describe_cut(line, sections, kind, brief, tags) if line else "No cut yet: design general templates."]
+        ask.append("Built-in templates already offered (do NOT repeat them): " + vtemplates.builtin_summary())
+        if vibe:
+            ask.append(f"The person wants: {vibe}")
+        if trend:
+            ask.append("What is trending right now, as the person describes it (borrow the STYLE -- pacing, "
+                       f"effects, colour, text -- never a song): {trend}")
+        if base:
+            ask.append("Change THIS template as asked, keeping what works (answer one template): "
+                       + json.dumps({k: base.get(k) for k in ("name", "family", "grade", "rules", "transitions",
+                                                              "overlays", "text", "sfx", "music", "pace", "fade")}))
+        ask.append(f"Write {n} template{'s' if n > 1 else ''}.")
+        agent.use_planner_of(user.id)
+        turn = agent.GpuTurn(None, say=lambda t: j.update(stage=t), urgent=False)
+        try:
+            await turn.acquire()
+            j["stage"] = "Designing"
+            out = await _see(turn, [{"role": "system", "content": vtemplates.DESIGN_RULES},
+                                    {"role": "user", "content": "\n\n".join(ask)}],
+                             vtemplates.DESIGN_SCHEMA, num_predict=3500)
+        finally:
+            await turn.release()
+        made = []
+        for t in (out.get("templates") or [])[:n]:
+            saved = save_template(user, t, "trend" if trend else "tweak" if base else "designed",
+                                  parent=(base or {}).get("id"))
+            made.append({"id": saved["id"], "name": saved["name"], "fixes": saved.get("fixes")})
+        if not made:
+            raise RuntimeError("the model wrote no usable template")
+        j.update(status="done", made=made)
+        if pid:
+            editor._touch(pid)
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("template design failed: %s", exc)
+        j.update(status="failed", error=str(exc)[:200])
+
+
+def start_design(project, user, vibe: str = "", trend: str = "", base_key: str | None = None, n: int = 3) -> dict:
+    vibe, trend = str(vibe or "").strip()[:600], str(trend or "").strip()[:2000]
+    base = template_for(user, base_key) if base_key else None
+    if not (vibe or trend or base):
+        raise HTTPException(400, "describe the vibe (or paste what is trending)")
+    job = db.new_id("tdj")
+    pid = project["id"] if project else None
+    _designs[job] = {"id": job, "status": "designing", "pid": pid, "vibe": vibe, "stage": "Waiting for the thinking model"}
+    _spawn(_design(job, pid, user, vibe, trend, dict(base, id=base_key) if base else None, 1 if base else max(1, min(4, n))))
+    return {"job": job, "status": "designing"}
 
 
 # =========================================================================== reuse (2026-12-01)
@@ -2390,6 +2812,7 @@ def view(pid: str) -> dict:
         items.append(v)
     cut = _cut_state(pid)
     return {"items": items, "recommend": recommend(pid) if items else None, **cutkinds.for_ui(),
+            "tpl_all": [{"key": t["id"], "name": t["name"], "sub": t["tagline"]} for t in vtemplates.BUILTINS],
             "cut": {k: cut.get(k) for k in ("status", "stage", "settings", "summary", "note", "error",
                                             "film_s", "started", "at", "parts", "title", "fixes")},
             "last_song": bool(cut.get("music_clip") and db.one(
@@ -2565,7 +2988,81 @@ async def api_library_import(pid: str, request: Request):
 async def api_cut_look(pid: str, request: Request):
     user, project = _prod(request, pid)
     b = await request.json()
-    return set_look(project, str(b.get("theme") or ""))
+    await ensure_music_map(pid)
+    return set_look(project, str(b.get("theme") or b.get("template") or ""), user,
+                    b.get("sfx") if "sfx" in b else None)
+
+
+@router.get("/api/editor/{pid}/templates")
+async def api_templates(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    return gallery(pid, user)
+
+
+@router.post("/api/editor/{pid}/templates/preview")
+async def api_template_preview(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    b = await request.json()
+    return start_preview(project, user, b.get("id"), b.get("data"))
+
+
+@router.get("/api/editor/{pid}/templates/preview/{key}")
+async def api_template_preview_state(pid: str, key: str, request: Request):
+    _prod(request, pid)
+    key = key.removesuffix(".mp4")
+    st = _previews.get(key)
+    if request.url.path.endswith(".mp4"):
+        p = _preview_dir(pid) / f"{key}.mp4"
+        if not p.exists():
+            raise HTTPException(404)
+        return FileResponse(p, media_type="video/mp4")
+    if st is None or st.get("pid") != pid:
+        raise HTTPException(404, "no such preview")
+    return {k: st.get(k) for k in ("status", "url", "done", "total", "error")}
+
+
+@router.post("/api/editor/{pid}/templates/design")
+async def api_template_design(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    b = await request.json()
+    return start_design(project, user, b.get("vibe") or "", b.get("trend") or "", b.get("base"), int(b.get("n") or 3))
+
+
+@router.get("/api/editor/{pid}/templates/design/{job}")
+async def api_template_design_state(pid: str, job: str, request: Request):
+    _prod(request, pid)
+    j = _designs.get(job)
+    if j is None or j.get("pid") != pid:
+        raise HTTPException(404, "no such design job")
+    return {k: j.get(k) for k in ("status", "stage", "made", "error")}
+
+
+@router.post("/api/editor/{pid}/templates/tweak")
+async def api_template_tweak(pid: str, request: Request):
+    user, project = _prod(request, pid)
+    b = await request.json()
+    t = tweak(user, str(b.get("id") or ""), str(b.get("how") or ""))
+    return {"id": t["id"], "name": t["name"]}
+
+
+@router.post("/api/templates/{tid}/delete")
+async def api_template_delete(tid: str, request: Request):
+    from app import editor
+    user = editor._user(request)
+    db.run("DELETE FROM vtemplates WHERE id=? AND user_id=?", (tid, user.id))
+    return {"ok": True}
+
+
+@router.post("/api/templates/{tid}/share")
+async def api_template_share(tid: str, request: Request):
+    """An admin puts a template in everyone's gallery (or takes it out)."""
+    from app import editor
+    user = editor._user(request)
+    if not user.is_admin:
+        raise HTTPException(403, "only an admin can share templates with everyone")
+    b = await request.json()
+    db.run("UPDATE vtemplates SET shared=?, updated_at=? WHERE id=?", (1 if b.get("shared", True) else 0, db.now(), tid))
+    return {"ok": True}
 
 
 @router.post("/api/editor/{pid}/cut/stop")

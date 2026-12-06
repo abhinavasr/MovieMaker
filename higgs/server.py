@@ -151,10 +151,19 @@ EMOTIONS = [  # first match in the direction wins (order = how specific the word
 ]
 
 
-def to_tags(direction: str) -> str:
-    """A plain-words direction -> Higgs sentence-level tags (at most one of each kind)."""
+def to_tags(direction: str, pace_only: bool = False) -> str:
+    """A plain-words direction -> Higgs sentence-level tags (at most one of each kind).
+    pace_only: just the speed tag -- the last try for a beat that keeps leaving the voice."""
     d = (direction or "").lower()
     if not d.strip():
+        return ""
+    if pace_only:
+        for pat, tag in ((r"very fast|rapid[- ]fire|rattl|breathless", "speed_very_fast"),
+                         (r"fast|quick|rapid|brisk|(?<!un)rush|(?<!un)hurri", "speed_fast"),
+                         (r"very slow|drawn[- ]out", "speed_very_slow"),
+                         (r"slow|unhurried|measured|deliberate|lingering", "speed_slow")):
+            if re.search(pat, d):
+                return f"<|prosody:{tag}|>"
         return ""
     tags = []
     if re.search(r"whisper|hushed|under (his|her|their) breath", d):
@@ -205,9 +214,12 @@ def _ref(path: str) -> dict:
     return {"waveform": torch.from_numpy(wav[: int(MAX_REF_S * sr)]).view(1, 1, -1), "sample_rate": sr}
 
 
-def _gen(b, text: str, ref: dict, ref_text: str, seed: int) -> np.ndarray:
+def _gen(b, text: str, ref: dict, ref_text: str, seed: int, temperature: float = 0.5) -> np.ndarray:
+    # 2026-12-05: the caller's temperature is used (it was fixed at 0.8, so the studio's 0.7
+    # never reached the model).
     out = N.generate_higgs_audio(b, text=text, reference_audio=ref, reference_audio_path="",
-                                 reference_text=ref_text or "", max_new_tokens=2048, temperature=0.8,
+                                 reference_text=ref_text or "", max_new_tokens=2048,
+                                 temperature=float(temperature),
                                  top_p=0.95, top_k=50, seed=int(seed), trim_reference_audio=True,
                                  silence_threshold_db=-42.0, max_reference_seconds=MAX_REF_S)
     return out["waveform"].view(-1).float().numpy()
@@ -220,12 +232,16 @@ def _f0(y: np.ndarray, sr: int = SR) -> np.ndarray:
     return f0[voiced & ~np.isnan(f0)]
 
 
-def _best(takes: list[np.ndarray], ref_hz: float | None) -> np.ndarray:
+# The voice's band (2026-12-05): "Should Billionaires Exist?" -- Abhay (116 Hz) came out at +9 and
+# +15..+18 semitones on two lines because BOTH takes were out of range and the closest was kept
+# anyway. A take outside this band is never accepted while another round can still be tried.
+BAND_UP, BAND_DOWN = 3.0, -6.0
+
+
+def _best(takes: list[np.ndarray], ref_hz: float | None) -> tuple[np.ndarray, bool, float]:
     """The liveliest take that is still the character's voice: not much longer than the
     others (looping), and not more than 4 semitones ABOVE the voice (falsetto). Going lower is
     allowed: "dry and flat, low pitch" beats sit well under the voice's usual pitch."""
-    if len(takes) == 1:
-        return takes[0]
     mid = sorted(len(t) for t in takes)[len(takes) // 2]
     ok = [t for t in takes if len(t) <= mid * 1.35] or takes
     scored = []
@@ -234,28 +250,49 @@ def _best(takes: list[np.ndarray], ref_hz: float | None) -> np.ndarray:
         live = float(np.std(12 * np.log2(f0 / np.median(f0)))) if f0.size >= 10 else 0.0
         up = 12 * np.log2(np.median(f0) / ref_hz) if (ref_hz and f0.size >= 10) else 0.0
         scored.append((live, up, t))
-    good = [x for x in scored if x[1] <= 4.0] or [min(scored, key=lambda x: x[1])]
+    good = [x for x in scored if BAND_DOWN <= x[1] <= BAND_UP]
     log.info("takes: liveliness %s, semitones above the voice %s",
              ", ".join(f"{x[0]:.2f}" for x in scored), ", ".join(f"{x[1]:.1f}" for x in scored))
-    return max(good, key=lambda x: x[0])[2]
+    if good:
+        best = max(good, key=lambda x: x[0])
+        return best[2], True, best[1]
+    best = min(scored, key=lambda x: abs(x[1]))
+    return best[2], False, best[1]
 
 
-def _perform(b, beats: list[dict], ref_path: str, ref_text: str, n: int, base: int) -> np.ndarray:
+def _perform(b, beats: list[dict], ref_path: str, ref_text: str, n: int, base: int,
+             temperature: float = 0.5) -> tuple[np.ndarray, int]:
+    """Each beat in the reference voice. A beat whose takes all leave the voice's band is tried
+    again: lower temperature and new seeds, then without the expressive tags (pace kept). Only
+    if every round misses is the closest take kept -- and counted, so the studio can flag it."""
     ref = _ref(ref_path)
-    ref_hz = None
-    if n > 1:
-        f0 = _f0(ref["waveform"].view(-1).numpy(), ref["sample_rate"])
-        ref_hz = float(np.median(f0)) if f0.size >= 10 else None
-    pieces = []
+    f0 = _f0(ref["waveform"].view(-1).numpy(), ref["sample_rate"])
+    ref_hz = float(np.median(f0)) if f0.size >= 10 else None
+    pieces, off = [], 0
     for k, beat in enumerate(beats):
         if k:
             pieces.append(np.zeros(int((beat["pause"] or 0.12) * SR), dtype=np.float32))
-        text = to_tags(beat["instruct"]) + with_sfx(beat["text"])
-        takes = [_gen(b, text, ref, ref_text, base + 1000 * k + 101 * i) for i in range(n)]
-        pieces.append(_best(takes, ref_hz))
+        said = with_sfx(beat["text"])
+        rounds = [(to_tags(beat["instruct"]), temperature),
+                  (to_tags(beat["instruct"]), max(0.3, temperature - 0.2)),
+                  (to_tags(beat["instruct"], pace_only=True), 0.35)]
+        tried = []
+        for r, (tags, temp) in enumerate(rounds):
+            takes = [_gen(b, tags + said, ref, ref_text, base + 1000 * k + 101 * i + 7919 * r, temp)
+                     for i in range(n)]
+            take, ok, up = _best(takes, ref_hz)
+            tried.append((abs(up), take))
+            if ok or ref_hz is None:
+                break
+            log.warning("beat %d off the voice (%+.1f st) in round %d; trying again", k, up, r + 1)
+        else:
+            off += 1
+            take = min(tried, key=lambda x: x[0])[1]
+            log.warning("beat %d stayed off the voice after %d rounds; kept the closest", k, len(rounds))
+        pieces.append(take)
     out = np.concatenate(pieces) if pieces else np.zeros(SR, dtype=np.float32)
     peak = float(np.max(np.abs(out))) if out.size else 0.0
-    return out * (0.98 / peak) if peak > 0.99 else out
+    return (out * (0.98 / peak) if peak > 0.99 else out), off
 
 
 def _beats(raw: str | None, text: str, instruct: str | None) -> list[dict]:
@@ -319,7 +356,8 @@ async def clone(text: str = Form(""), reference_audio: UploadFile = File(...),
         sf.write(path, wav, sr)
         try:
             out = await asyncio.wait_for(asyncio.to_thread(
-                E.run, lambda b: _perform(b, parts, path, reference_text or "", n, base), keep), TIMEOUT)
+                E.run, lambda b: _perform(b, parts, path, reference_text or "", n, base,
+                                          float(temperature) if temperature else 0.5), keep), TIMEOUT)
         except GpuBusy:
             raise HTTPException(503, "the GPU is busy right now; try again in a few minutes")
         except asyncio.TimeoutError:
@@ -329,7 +367,8 @@ async def clone(text: str = Form(""), reference_audio: UploadFile = File(...),
         except Exception as exc:                               # noqa: BLE001
             log.exception("render failed")
             raise HTTPException(500, f"render failed: {type(exc).__name__}: {exc}")
+    out, off = out
     buf = io.BytesIO()
     sf.write(buf, out, SR, format="WAV")
     return Response(buf.getvalue(), media_type="audio/wav",
-                    headers={"X-TTS-Duration-S": f"{len(out) / SR:.3f}"})
+                    headers={"X-TTS-Duration-S": f"{len(out) / SR:.3f}", "X-TTS-Off-Voice": str(off)})

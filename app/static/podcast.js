@@ -169,7 +169,7 @@
     });
     root.querySelector("[data-delete]")?.addEventListener("click", async () => {
       if (!confirm("Delete this podcast's research and script? (A production it made stays in the editor.)")) return;
-      try { await call("/delete", {}); location.href = "/podcast"; } catch (err) { msg(err.message); }
+      try { await call("/delete", {}); location.href = "/edit"; } catch (err) { msg(err.message); }
     });
   }
 
