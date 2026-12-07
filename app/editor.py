@@ -232,7 +232,8 @@ def _jl(text, default):
 # applied proposal made it, or the assistant made it directly.
 
 def create(user: auth.User, title: str, story: str = "", aspect: str = "9:16",
-           fmt: str | None = None, answers: dict | None = None) -> str:
+           fmt: str | None = None, answers: dict | None = None, autopilot: bool = False,
+           base: str = "") -> str:
     pid = service.create_project(user, (title or "Untitled production")[:120], "storyboard",
                                  story or "")
     project = db.one("SELECT * FROM projects WHERE id=?", (pid,))
@@ -248,6 +249,14 @@ def create(user: auth.User, title: str, story: str = "", aspect: str = "9:16",
         params["format"] = fmt                   # the template chosen in the New production form
         params["format_answers"] = {k: v for k, v in (answers or {}).items()
                                     if isinstance(v, (str, int, float))}
+    if autopilot:
+        # The website's productions run themselves (2026-12-06, the person: "automate as much as
+        # possible with clear message to user and only asking for action when you don't know what to
+        # do next"): story -> scenes and lines -> characters and pictures -> (the person looks and
+        # makes the videos) -> the mix. Looks are not a gate: the person changes any of them later.
+        params["autopilot"] = True
+        params["wait_for_cast"] = False
+        params["_autopilot"] = {"since": db.now(), "base": base}
     db.set_params(pid, params)
     set_aspect(db.one("SELECT * FROM projects WHERE id=?", (pid,)), aspect)
     _new_scene(pid, "Scene 1", "", 0)
@@ -1501,6 +1510,7 @@ async def _run_angles() -> None:
 
 async def _run_scripts() -> None:
     from app import agent
+    voiced = 0
     for c in db.query("SELECT c.id, c.project_id, p.user_id AS owner FROM prod_clips c JOIN projects p "
                       "ON p.id=c.project_id WHERE c.status='script' AND c.auto=1 "
                       # lines waiting for their character's voice are skipped, not counted
@@ -1509,10 +1519,12 @@ async def _run_scripts() -> None:
                       "(r.voice_path IS NULL OR r.voice_path='') AND (r.speaker IS NULL OR "
                       "r.speaker='') AND r.voice_design != 'off' AND r.voice_auto=1 AND "
                       "r.voice_job IS NOT NULL)) "
-                      # lines of characters not chosen yet are skipped, not counted
-                      "AND (c.ref_id IS NULL OR NOT EXISTS (SELECT 1 FROM prod_refs r2 WHERE "
-                      "r2.id=c.ref_id AND r2.kind='character' AND r2.approved=0)) "
-                      "ORDER BY c.project_id, c.start_s LIMIT 12"):
+                      # lines of characters not chosen yet wait (unchosen() below), but only in a
+                      # production that waits for the person's choice: a self-running one has no
+                      # such gate (2026-12-06: its lines were never voiced)
+                      "ORDER BY c.project_id, c.start_s LIMIT 500"):
+        if voiced >= 12:
+            break                                       # 12 a pass, as before
         user = agent.load_user(c["owner"])
         project = db.one("SELECT * FROM projects WHERE id=?", (c["project_id"],))
         if user is None or project is None:
@@ -1520,6 +1532,7 @@ async def _run_scripts() -> None:
         cl = db.one("SELECT ref_id FROM prod_clips WHERE id=?", (c["id"],))
         if cl and cl["ref_id"] and unchosen(c["project_id"], [cl["ref_id"]]):
             continue          # voiced once the person has chosen this character
+        voiced += 1
         try:
             await voice_script(project, user, c["id"])
         except HTTPException as exc:
@@ -1527,11 +1540,182 @@ async def _run_scripts() -> None:
             db.run("UPDATE prod_clips SET auto=0, error=? WHERE id=?", (str(exc.detail)[:300], c["id"]))
 
 
+# Two turns, not one (2026-12-06 test): planned together, add_lines got placeholder shot ids
+# ("the Scene 1 MCU shot of Mira (from $1)") because the shots did not exist yet, and failed.
+AUTOPILOT_BUILD = (
+    "Build this production from its story now, without asking me anything: define all the scenes "
+    "and their shots. Keep the shape I chose ({aspect}) exactly; never change the aspect. Only "
+    "scenes and shots in this step: the spoken lines come next, and the studio draws the pictures "
+    "after that. Never make videos.")
+AUTOPILOT_LINES = (
+    "Now the spoken lines, without asking me anything: put every line of dialogue and narration "
+    "from the story under the shot where it is said, word for word, with its speaker (add_lines, "
+    "using the real shot ids from the production). If the story has no spoken lines, add none and "
+    "say so in one sentence. Do not draw pictures or make videos.")
+
+
+def autopilot_state(params: dict) -> dict:
+    return params.get("_autopilot") or {}
+
+
+def _autopilot_save(pid: str, ap: dict) -> None:
+    p = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
+    p["_autopilot"] = ap
+    db.set_params(pid, p)
+
+
+def autopilot_resume(pid: str) -> None:
+    """The person pressed Continue after a Stop: the autopilot goes on from where it was."""
+    p = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
+    ap = autopilot_state(p)
+    ap.update(paused=False, since=db.now(), note=None)
+    p["autopilot"] = True
+    p["_autopilot"] = ap
+    db.set_params(pid, p)
+
+
+async def _run_autopilot() -> None:
+    """Advance self-running productions by one mechanical step each pass. It never makes videos
+    (the person's rule, 2026-11-24: pictures and videos are separate steps they start) and never
+    overrides a Stop: Stop pauses it until they press Continue."""
+    from app import agent
+    for project in db.query("SELECT * FROM projects WHERE mode='storyboard' AND "
+                            "params_json LIKE '%\"autopilot\": true%'"):
+        pid = project["id"]
+        params = db.params_of(project)
+        ap = autopilot_state(params)
+        if not params.get("autopilot") or ap.get("paused") or params.get("library"):
+            continue
+        if (params.get("_stopped_at") or 0) > (ap.get("since") or 0):
+            ap.update(paused=True, note="Paused because you pressed Stop. Press Continue to let the studio carry on.")
+            _autopilot_save(pid, ap)
+            continue
+        user = agent.load_user(project["user_id"])
+        if user is None:
+            continue
+        try:
+            if params.get("format") == "footage":
+                await _autopilot_footage(project, user, params, ap)
+                continue
+            if (_podcast_view(pid) or {}).get("active"):
+                continue                                    # the podcast run builds its own shots
+            thread = db.one("SELECT * FROM agent_threads WHERE project_id=? ORDER BY created_at LIMIT 1", (pid,))
+            if thread and thread["status"] in ("queued", "planning", "executing", "watching"):
+                continue                                    # the assistant is still on it
+            shots = ordered_shots(pid)
+            if not ap.get("build"):
+                if shots or params.get("format") == "podcast":   # a podcast's run builds its shots
+                    if not shots:
+                        continue
+                    ap["lines"] = ap.get("lines") or db.now()     # its lines came with it
+                    ap["build"] = db.now()                  # already built (a podcast, an import)
+                elif (project["story"] or "").strip():
+                    if thread is None:
+                        tid = _autopilot_thread(user, project, ap)
+                        thread = db.one("SELECT * FROM agent_threads WHERE id=?", (tid,))
+                    await agent._say(user, thread, AUTOPILOT_BUILD.format(aspect=aspect_of(params)), [])
+                    ap["build"] = db.now()
+                    ap["note"] = None
+                    _autopilot_save(pid, ap)
+                    log.info("autopilot %s: building the scenes and lines", pid)
+                    continue
+                else:
+                    continue                                # no story yet: the person writes it
+            if shots and not ap.get("lines"):
+                ap["lines"] = db.now()
+                _autopilot_save(pid, ap)
+                if thread is None:
+                    thread = db.one("SELECT * FROM agent_threads WHERE id=?", (_autopilot_thread(user, project, ap),))
+                await agent._say(user, thread, AUTOPILOT_LINES, [])
+                log.info("autopilot %s: adding the spoken lines", pid)
+                continue
+            # Lines left unvoiced (a Stop cancelled their voicing) are voiced again once the studio
+            # carries on; a line that failed with a reason keeps it and stays for the person.
+            db.run("UPDATE prod_clips SET auto=1 WHERE project_id=? AND status='script' AND "
+                   "(auto IS NULL OR auto=0) AND (error IS NULL OR error='')", (pid,))
+            if not ap.get("pictures"):
+                if not shots:
+                    if db.now() - ap["build"] > 120 and not ap.get("note"):
+                        ap["note"] = ("The assistant could not build scenes from this story. Tell it what "
+                                      "you want in the Agent tab, or press ✨ Build shots to try again.")
+                        _autopilot_save(pid, ap)
+                    continue
+                prepare_render(project, user, None, "pictures")
+                ap["pictures"] = db.now()
+                _autopilot_save(pid, ap)
+                log.info("autopilot %s: pictures for %d shots", pid, len(shots))
+                continue
+            await _autopilot_export(project, params, ap, shots)
+        except HTTPException as exc:
+            ap["note"] = str(exc.detail)[:300]
+            _autopilot_save(pid, ap)
+        except Exception:                                   # noqa: BLE001
+            log.exception("autopilot %s", pid)
+
+
+async def _autopilot_export(project, params: dict, ap: dict, shots: list) -> None:
+    """The mix needs no GPU: once every shot has its video, the film is mixed for download."""
+    pid = project["id"]
+    if not ap.get("export") and shots and not service.is_rendering(project) and \
+            (params.get("_export") or {}).get("status") != "running" and \
+            all(s["status"] == "done" and s["clip_path"] and Path(s["clip_path"]).exists() for s in shots):
+        ap["export"] = db.now()
+        _autopilot_save(pid, ap)
+        await export(project)
+        log.info("autopilot %s: mixing the film", pid)
+
+
+def _autopilot_thread(user, project, ap: dict) -> str:
+    """The production's assistant conversation (the same one the editor's Agent tab opens)."""
+    pid = project["id"]
+    row = db.one("SELECT id FROM agent_threads WHERE project_id=? ORDER BY created_at LIMIT 1", (pid,))
+    if row:
+        return row["id"]
+    tid = db.new_id("thr")
+    now = db.now()
+    db.run("INSERT INTO agent_threads (id, user_id, title, status, base_url, created_at, updated_at, project_id) "
+           "VALUES (?,?,?,?,?,?,?,?)", (tid, user.id, f"🎬 {project['title']}"[:70], "idle",
+                                         ap.get("base") or cfg.PUBLIC_URL or "", now, now, pid))
+    return tid
+
+
+async def _autopilot_footage(project, user, params: dict, ap: dict) -> None:
+    """A cut of the person's own footage starts by itself once their files have stopped arriving
+    (every choice on the panel has a suggested default; they change it and cut again after)."""
+    from app import footage
+    pid = project["id"]
+    if ap.get("cut"):
+        if footage._cut_state(pid).get("status") == "done":
+            await _autopilot_export(project, params, ap, ordered_shots(pid))
+        return
+    if footage._cut_state(pid).get("status"):
+        ap["cut"] = db.now()
+        _autopilot_save(pid, ap)
+        return
+    rows = db.query("SELECT kind, status, updated_at FROM prod_media WHERE project_id=?", (pid,))
+    if not any(r["kind"] in ("video", "photo") for r in rows) or any(r["status"] == "uploading" for r in rows):
+        return
+    if db.now() - max(r["updated_at"] or 0 for r in rows) < 45:
+        return                                              # files may still be arriving
+    rec = footage.recommend(pid) or {}
+    songs = db.query("SELECT id FROM prod_media WHERE project_id=? AND kind='music' AND status!='failed' "
+                     "ORDER BY idx", (pid,))
+    kind = (params.get("format_answers") or {}).get("cut_kind") or rec.get("kind") or "montage"
+    body = {"kind": kind, "answers": {}, "theme": "auto", "brief": project["story"] or "", "length": "auto",
+            "pace": "auto", "music": {"kind": "song", "media": songs[0]["id"]} if songs else {"kind": "write"},
+            "aspect": aspect_of(params)}
+    ap["cut"] = db.now()
+    _autopilot_save(pid, ap)
+    footage.start_cut(project, user, body)
+    log.info("autopilot %s: cutting the footage (%s)", pid, kind)
+
+
 async def _run_pending() -> None:
     await _run_angles()
     await _run_voices()
     await _run_scripts()
     await _run_auto_shots()
+    await _run_autopilot()
     from app import agent
     for project in db.query("SELECT * FROM projects WHERE mode='storyboard' AND "
                             "params_json LIKE '%_render_after%'"):
@@ -2724,6 +2908,11 @@ def drawing_progress(pid: str) -> dict | None:
     something going on! user will get frustrated and cancel everything"."""
     params = db.params_of(db.one("SELECT * FROM projects WHERE id=?", (pid,)))
     jobs = params.get("_auto_shots") or []
+    crew = _crew_progress(params)
+    if not jobs and crew:
+        return {"shots_total": crew["total"], "shots_done": crew["passed"], "stages": {"crew": crew["total"]},
+                "pictures_done": crew["drawn"], "pictures_pending": max(0, crew["working_on"] - crew["drawn"]),
+                "queue": _wis_q["n"], "waiting_for_looks": [], "eta_s": 0, "since": crew["since"], "crew": crew}
     if not jobs:
         return None
     stages: dict[str, int] = {}
@@ -2746,7 +2935,38 @@ def drawing_progress(pid: str) -> dict | None:
             # batch's own count if the queue is not known yet), not both added together
             "eta_s": int(max(_wis_q["n"], pending_pics) * (SECONDS_PER_PEOPLE_PICTURE if _people_in(pid)
                                                             else SECONDS_PER_PICTURE)) if pending_pics else 0,
-            "since": batch.get("started")}
+            "since": batch.get("started"), **({"crew": crew} if crew else {})}
+
+
+def _crew_progress(params: dict) -> dict | None:
+    """The picture crew's run, in the person's words (2026-12-06, the person: "where can the user
+    know what's going on?" -- the crew's work showed nowhere in the editor)."""
+    st = params.get("_crew") or {}
+    if not st.get("running"):
+        return None
+    msg, stage = st.get("message") or "", st.get("stage") or ""
+    pr = st.get("progress") or {}
+    total = int(pr.get("total") or len(st.get("todo") or []))
+    if stage.startswith("fixing"):
+        label = f"Checking and fixing the scenes that failed (round {st.get('round') or 1} of 2)"
+    elif stage == "drawing":
+        label = "Drawing each scene, then checking it against the story and the characters"
+    elif "showrunner" in msg:
+        label = "Reading the story"
+    elif "story editor" in msg:
+        label = "Picking the key moment of each scene"
+    elif "character designer" in msg:
+        label = "Studying the characters' reference pictures" + (f" ({msg.split(':')[1].strip()})" if msg.count(":") >= 1 else "")
+    elif "continuity" in msg:
+        label = "Continuity: who is in each scene, where, and what they hold"
+    elif "shot planner" in msg:
+        label = "Planning each scene's picture" + (f" ({msg.split(':', 1)[1].strip()})" if ":" in msg else "")
+    else:
+        label = "Preparing the scene pictures"
+    return {"label": label, "stage": stage, "total": total, "drawn": int(pr.get("drawn") or 0),
+            "checked": int(pr.get("checked") or 0), "passed": int(pr.get("passed") or 0),
+            "working_on": int(pr.get("working_on") or total), "round": st.get("round"),
+            "since": st.get("started"), "scenes": st.get("todo") or []}
 
 
 async def refresh_wis_queue() -> None:
@@ -4797,6 +5017,10 @@ def state(project, base: str) -> dict:
     tm = timings(pid)
     refs = db.query("SELECT * FROM prod_refs WHERE project_id=? ORDER BY idx", (pid,))
     shots = ordered_shots(pid)
+    _cst = params.get("_crew") or {}
+    _by_n = service.shots_of(pid)
+    crew_ids = {_by_n[n - 1]["id"] for n in (_cst.get("todo") or []) if 0 < n <= len(_by_n)} \
+        if _cst.get("running") else set()
     scenes = []
     for sc in scenes_of(pid):
         scenes.append({"id": sc["id"], "title": sc["title"], "summary": sc["summary"],
@@ -4819,7 +5043,8 @@ def state(project, base: str) -> dict:
             "needs_picture": needs_picture(pid, s),
             "ref_videos": [{"i": i, "label": lbl} for i, (lbl, _) in
                            enumerate(_ref_video_items(pid, s))],
-            "auto": next((j["stage"] for j in params.get("_auto_shots") or [] if j["shot"] == s["id"]), None),
+            "auto": next((j["stage"] for j in params.get("_auto_shots") or [] if j["shot"] == s["id"]),
+                         "crew" if crew_ids and s["id"] in crew_ids else None),
             "error": s["error"], "picture": _asset_url(pid, s["asset_id"]),
             "clip": f"/api/editor/{pid}/shots/{s['id']}/clip?v={int(Path(s['clip_path']).stat().st_mtime)}"
                     if clip_ok else None})
@@ -4891,6 +5116,9 @@ def state(project, base: str) -> dict:
         "format_answers": params.get("format_answers") or {},
         "image_model": params.get("image_model") or "",
         "wait_for_cast": params.get("wait_for_cast", True) is not False,
+        "autopilot": {"on": bool(params.get("autopilot")), "paused": bool(autopilot_state(params).get("paused")),
+                      "note": autopilot_state(params).get("note") or "",
+                      "built": bool(autopilot_state(params).get("build"))},
         "planner": cfg.PLANNER_MODEL,
         "video_refs": bool(params.get("video_refs")),
         "thread_id": thread["id"] if thread else None,
@@ -6219,7 +6447,8 @@ async def api_create(request: Request):
         raise HTTPException(400, "that kind of production is not available yet")
     pid = create(user, str(b.get("title") or "Untitled production"), str(b.get("story") or ""),
                  str(b.get("aspect") or b.get("orientation") or "9:16"),
-                 fmt or None, b.get("answers") if isinstance(b.get("answers"), dict) else None)
+                 fmt or None, b.get("answers") if isinstance(b.get("answers"), dict) else None,
+                 autopilot=True, base=service.base_url(request))
     return {"id": pid}
 
 
@@ -6805,6 +7034,15 @@ async def api_dismiss(pid: str, prop: str, request: Request):
     return {"ok": True}
 
 
+@router.post("/api/editor/{pid}/autopilot")
+async def api_autopilot(pid: str, request: Request):
+    """Continue after a Stop (or turn the studio's self-running on for an older production)."""
+    user = _user(request)
+    project = production(user, pid)
+    autopilot_resume(project["id"])
+    return {"ok": True}
+
+
 @router.post("/api/editor/{pid}/export")
 async def api_export(pid: str, request: Request):
     user = _user(request)
@@ -6905,7 +7143,56 @@ def ai_activity(project) -> dict:
             "voicing": voicing,
             "agent": thread["status"] if thread and thread["status"] in
             ("queued", "planning", "executing", "watching") else None,
-            "exporting": (params.get("_export") or {}).get("status") == "running"}
+            "exporting": (params.get("_export") or {}).get("status") == "running",
+            "crew": bool((params.get("_crew") or {}).get("running"))}
+
+
+def whose_turn(project) -> dict:
+    """Whose turn it is in this production, in one line: {"who": "studio"|"you"|"done"|"none",
+    "what": ...}. The Projects page's badge and the agents' get_status read it (the editor's
+    workflow bar works it out in the page with the same order). 2026-12-06, the person: "be very
+    clear to the user if their intervention is required or not"."""
+    pid = project["id"]
+    params = db.params_of(project)
+    a = ai_activity(project)
+    pod = (_podcast_view(pid) or {}).get("active")
+    if pod or a["crew"] or a["rendering"] or a["pictures"] or a["voicing"] or a["agent"] or a["exporting"]:
+        what = ("making the podcast" if pod else "drawing and checking the pictures" if a["crew"] or a["pictures"]
+                else "making the videos" if a["rendering"] else "voicing the lines" if a["voicing"]
+                else "mixing the film" if a["exporting"] else "the assistant is working")
+        if not (a["shots_waiting"] and any(j.get("stage") == "looks" for j in params.get("_auto_shots") or [])):
+            return {"who": "studio", "what": what}
+    shots = ordered_shots(pid)
+    if params.get("format") == "footage":
+        cut = (_footage_view(pid) or {}).get("cut") or {}
+        if cut.get("status") in ("queued", "music", "watching", "planning", "applying"):
+            return {"who": "studio", "what": "cutting your footage"}
+        if not shots:
+            return {"who": "you", "what": "add your footage and make the cut"}
+    if params.get("wait_for_cast", True) is not False:
+        waiting = [r["name"] for r in db.query("SELECT name, image_id FROM prod_refs WHERE project_id=? AND "
+                                               "kind='character' AND approved=0", (pid,)) if r["image_id"]]
+        if waiting:
+            return {"who": "you", "what": "choose how " + ", ".join(waiting[:3]) + " look"}
+    if not shots:
+        return {"who": "you" if project["story"] else "none",
+                "what": "build the scenes from the story" if project["story"] else "write the story"}
+    if a["shots_waiting"]:
+        return {"who": "studio", "what": "preparing the pictures"}
+    need = sum(1 for s in shots if not s["asset_id"] and s["start_from"] != "prev_last" and needs_picture(pid, s))
+    if need:
+        return {"who": "you", "what": f"draw the pictures ({need} shot{'' if need == 1 else 's'})"}
+    unvoiced = db.one("SELECT COUNT(*) AS n FROM prod_clips WHERE project_id=? AND status='script' AND "
+                      "(auto IS NULL OR auto=0)", (pid,))["n"]
+    if unvoiced:
+        return {"who": "you", "what": f"voice the lines ({unvoiced})"}
+    vids = sum(1 for s in shots if s["status"] != "done" or not (s["clip_path"] and Path(s["clip_path"]).exists()))
+    if vids:
+        return {"who": "you", "what": f"make the videos ({vids} shot{'' if vids == 1 else 's'})"}
+    exp = params.get("_export") or {}
+    if exp.get("status") == "done" and export_path(pid).exists():
+        return {"who": "done", "what": "exported"}
+    return {"who": "you", "what": "export the film"}
 
 
 def _podcast_view(pid: str) -> dict | None:
@@ -6941,6 +7228,9 @@ async def stop_all(project, user: auth.User) -> dict:
     # planning sent 22 pictures 3 s after the person pressed Stop (2026-11-26).
     params["_stopped_at"] = db.now()
     db.set_params(pid, params)
+    from app import crew as _crew               # after the write above, which holds an older _crew
+    if _crew.stop(pid):
+        done["crew"] = True
     for r in db.query("SELECT id FROM prod_refs WHERE project_id=? AND angles LIKE '%_auto%'", (pid,)):
         db.run("UPDATE prod_refs SET angles='{}' WHERE id=?", (r["id"],))
     # pictures: cancel in WIS too, so they stop using the card

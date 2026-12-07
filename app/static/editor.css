@@ -948,3 +948,43 @@ body.tpl-on { overflow: hidden; }
   .ed-top .ed-title { min-width: 96px; }
   .ed-topr .ed-next.done { display: none; }   /* Export is right there; the title needs the room */
 }
+
+/* ---- workflow bar (2026-12-06): whose turn it is, and the steps in order ---- */
+.ed:has(.ed-flow:not([hidden])) { grid-template-rows: auto auto minmax(0, 1fr); }
+.ed-flow { display: flex; align-items: center; gap: 16px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.ed-flow .fl-head { display: flex; align-items: center; gap: 10px; flex: 1 1 auto; min-width: 0; }
+.ed-flow .fl-i { font-size: 18px; line-height: 1; }
+.ed-flow .fl-t { display: flex; flex-direction: column; min-width: 0; }
+.ed-flow .fl-t b { font-size: 14px; }
+.ed-flow .fl-t span { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ed-flow.k-you { background: color-mix(in srgb, var(--gold) 14%, var(--panel)); border-bottom-color: color-mix(in srgb, var(--gold) 45%, var(--line)); }
+.ed-flow.k-you .fl-t b { color: var(--gold-2); }
+.ed-flow.k-work .fl-t b { color: var(--ok); }
+.ed-flow.k-done .fl-t b { color: var(--ok); }
+.ed-flow .fl-go, .ed-flow .fl-also { flex: 0 0 auto; white-space: nowrap; }
+.ed-flow .fl-steps { display: flex; gap: 4px; list-style: none; margin: 0; padding: 0; flex: 0 0 auto; }
+.ed-flow .fl-steps li { display: flex; align-items: center; gap: 5px; padding: 3px 8px 3px 4px; border-radius: 999px; font-size: 12px; color: var(--faint); border: 1px solid transparent; }
+.ed-flow .fl-steps .d { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 700; background: var(--panel-3); color: var(--muted); }
+.ed-flow .fl-steps .s-done { color: var(--muted); } .ed-flow .fl-steps .s-done .d { background: color-mix(in srgb, var(--ok) 25%, var(--panel-3)); color: var(--ok); }
+.ed-flow .fl-steps .s-work { color: var(--ink); border-color: color-mix(in srgb, var(--ok) 45%, var(--line)); }
+.ed-flow .fl-steps .s-work .d { background: transparent; }
+.ed-flow .fl-steps .s-work .spin { width: 12px; height: 12px; border: 2px solid var(--ok); border-right-color: transparent; border-radius: 50%; display: inline-block; animation: flspin .9s linear infinite; }
+.ed-flow .fl-steps .s-you { color: var(--gold-2); border-color: var(--gold); font-weight: 600; } .ed-flow .fl-steps .s-you .d { background: var(--gold); color: var(--accent-ink); }
+.ed-flow .fl-steps .s-skip { opacity: .6; border-style: dashed; border-color: var(--line); }
+@keyframes flspin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ed-flow .fl-steps .s-work .spin { animation: none; } }
+@media (max-width: 1100px) { .ed-flow .fl-steps .s-done .l, .ed-flow .fl-steps .s-later .l, .ed-flow .fl-steps .s-skip .l { display: none; } }
+@media (max-width: 760px) {
+  .ed-flow { flex-wrap: wrap; gap: 6px; padding: 6px 10px; }
+  .ed-flow .fl-head { flex-wrap: wrap; align-items: flex-start; }
+  .ed-flow .fl-t { flex: 1 1 0; }
+  .ed-flow .fl-i { font-size: 15px; margin-top: 1px; }
+  .ed-flow .fl-t span { white-space: normal; }
+  .ed-flow .fl-steps { width: 100%; overflow-x: auto; }
+  .ed-flow .fl-steps .l { display: none; } .ed-flow .fl-steps .s-you .l, .ed-flow .fl-steps .s-work .l { display: inline; }
+}
+/* Projects page: whose turn it is, per production (2026-12-06) */
+.el-turn { font-style: normal; font-size: .74rem; font-weight: 600; align-self: flex-start; padding: 2px 8px; border-radius: 999px; margin-bottom: 3px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.el-turn.t-you { background: color-mix(in srgb, var(--gold) 22%, transparent); color: var(--gold-2); border: 1px solid var(--gold); }
+.el-turn.t-studio { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); }
+.el-turn.t-done { color: var(--muted); border: 1px solid var(--line); }

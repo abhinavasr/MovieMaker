@@ -167,6 +167,9 @@ def _status(project_id: str, base: str) -> dict:
         out["error"] = project["error"]
     if project["mode"] == "storyboard":
         from app import editor
+        # One line on whose turn it is: "studio" = wait and poll; "you" = the person (or you, the
+        # agent, for them) does `what` next.
+        out["whose_turn"] = editor.whose_turn(project)
         out["scenes"] = [{"scene": i + 1, "status": s["status"],
                           **({"has_picture": True} if s["asset_id"] else {}),
                           **({"error": s["error"]} if s["error"] else {})}

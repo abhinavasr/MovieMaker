@@ -149,12 +149,15 @@ CHAR_SCHEMA = {"type": "object", "properties": {
     "not_to_confuse_with": {"type": "string"}},
     "required": ["species", "anatomy_rules", "traits", "not_to_confuse_with"]}
 CHARACTER_DESIGNER = """You are the CHARACTER DESIGNER. The picture is the character's APPROVED
-reference card. Write: `species` (what they are); `anatomy_rules` -- 1-3 NEVER-rules about ONLY how
-it holds or carries things and which limbs it has -- each something a picture can visibly break,
+reference card. Write: `species` (what they are); `anatomy_rules` -- ONLY for a body unlike an
+ordinary person's (an animal, a creature, a robot); for an ordinary human write [] (people hold
+things in their hands, change clothes, take hats off -- none of that is a rule). Otherwise 1-3
+NEVER-rules about ONLY how it holds or carries things and which limbs it has -- each something a picture can visibly break,
 true in every pose ("never hands or fingers: if it holds something, it is in its mouth", "never
-arms: it holds things only in its beak; it has wings"), not behaviours that depend on the pose -- never about its mouth shape, lips, teeth or face, which the film's style decides; `traits` -- 3-5 VISIBLE features that
-tell them apart from the other characters at a glance (build and size, body colour, markings, outfit)
--- never mouth, tongue, teeth or eye details; and
+arms: it holds things only in its beak; it has wings"), not behaviours that depend on the pose -- never about its mouth shape, lips, teeth or face, which the film's style decides; `traits` -- 3-5 BIG features that
+tell them apart from the other characters at a glance, visible even in a wide shot (build and size,
+age, hair, skin or body colour, the main outfit colours) -- never small details (moles, freckles,
+stitching, jewellery, glasses on a cord), never mouth, tongue, teeth or eye details; and
 `not_to_confuse_with` -- what a model wrongly draws instead ("a white duck", "a winged person").
 JSON only."""
 
@@ -164,8 +167,8 @@ LEDGER_SCHEMA = {"type": "object", "properties": {
         "scene": {"type": "integer"}, "present": {"type": "array", "items": {"type": "string"}},
         "props": {"type": "array", "items": {"type": "object", "properties": {
             "name": {"type": "string"}, "count": {"type": "integer"},
-            "holder": {"type": "string"}, "how": {"type": "string"}},
-            "required": ["name", "count", "holder", "how"]}},
+            "holder": {"type": "string"}, "how": {"type": "string"}, "in_frame": {"type": "boolean"}},
+            "required": ["name", "count", "holder", "how", "in_frame"]}},
         "location": {"type": "string"}, "time_of_day": {"type": "string"},
         "links_to": {"type": "integer"}},
         "required": ["scene", "present", "props", "location", "time_of_day", "links_to"]}}},
@@ -175,7 +178,8 @@ picture where their subjects appear (how many of an object exist -- ONE stick, n
 things are held and with what, what each creature is and is not). Then for EVERY scene: `present`
 (the cast names in its first frame, only them), `props` (each object that matters: `count`, who
 `holder`s it and `how`, e.g. "stick", 1, "Sankata and Vikata", "the two ends in their beaks; the
-turtle bites the middle"), `location`, `time_of_day`, and `links_to` -- the number of the earlier
+turtle bites the middle", and `in_frame` -- false when it is out of the picture, e.g. a kite
+"off-frame above" that the characters look at), `location`, `time_of_day`, and `links_to` -- the number of the earlier
 scene this one continues in the same place and moment (its frame is a reference), or 0. JSON."""
 
 SPEC_SCHEMA = {"type": "object", "properties": {
@@ -202,7 +206,10 @@ RULE_CHECKER = """You check a character designer's rules against the character's
 (the picture). For each numbered rule answer: `shown_true_in_card` -- does the card itself obey it
 (a rule the card breaks is wrong: e.g. "tail never visible" when the card shows the tail);
 `true_in_every_pose` -- would EVERY correct picture of this character obey it, from any angle, in any
-pose or action (a rule that only holds from some angles or some poses is wrong). `why` in a few words.
+pose or action, including ordinary things the story may need (holding or carrying something,
+another angle, another time of day)? Their usual outfit, hair and colours DO count as true in every
+picture (a film keeps a character's look). A rule about what they do or hold that only holds in
+some pictures is wrong, and so is a detail too small to see in a wide shot. `why` in a few words.
 JSON only."""
 
 CRITIC = """You are the PICTURE CRITIC. You have NOT seen how this picture was made. First write
@@ -378,9 +385,15 @@ def questions(st: dict, n: int, spec: dict) -> list[dict]:
             qs.append({"id": f"I:{name}", "parent": f"P:{name}", "must": True, "tag": "CHARACTER",
                        "card": name,
                        "ask": f"Compare {name} in picture 1 with {name}'s card: build, colours, markings.",
-                       "expect": "; ".join(c["traits"]) + (f" (NOT {c['not_to_confuse_with']})"
-                                                           if c.get("not_to_confuse_with") else "")})
+                       # The same character overall, judged on the big features; one small detail the
+                       # shot is too wide or too dark to show is not a failure (2026-12-06: moles and
+                       # stitch texture failed 5 right pictures).
+                       "expect": f"recognisably the same character as the card: most of these match -- "
+                                 + "; ".join(c["traits"]) + (f" (NOT {c['not_to_confuse_with']})"
+                                                             if c.get("not_to_confuse_with") else "")})
     for i, pr in enumerate(led.get("props") or []):
+        if pr.get("in_frame") is False:
+            continue                     # out of the picture: nothing to count
         qs.append({"id": f"C:{i}", "must": True, "tag": "CONTINUITY",
                    "ask": f"How many {pr.get('name')} are in the picture, and who holds each one, with which body part?",
                    "expect": f"exactly {pr.get('count')} {pr.get('name')}; {pr.get('holder')}: {pr.get('how')}"})
@@ -543,9 +556,25 @@ async def _run(pid: str, user_id: str, only: list[int] | None = None,
             and editor.crew_draws(pid, shots[n - 1], eshots)]
     st["todo"] = todo
     _forget_stale(st, pid, shots)
-    turn = agent.GpuTurn(None, urgent=False)
+    # Say what the run is waiting for, in the crew's own state (2026-12-07: a crew queued behind a
+    # podcast's planner turn saved nothing until it got the card, so get_status showed no job and
+    # an outside agent decided the studio's queue was broken and started retrying).
+    said = {"t": None}
+
+    def say(text: str) -> None:
+        if text != said["t"]:
+            said["t"] = text
+            _note(pid, st, text)
+    say("queued: " + ("waiting for the planner model (another job is using it, e.g. a podcast "
+                      "being written); the pictures start as soon as it finishes"
+                      if agent._planner_lock.locked() else "starting"))
+    turn = agent.GpuTurn(None, say=say, urgent=False)
+    _waiting[pid] = list(only) if only else None
     try:
-        await turn.acquire()
+        try:
+            await turn.acquire()
+        finally:
+            _waiting.pop(pid, None)
         await _preproduction(pid, user, st, turn)
         specs = st.setdefault("specs", {})
         for n in todo:
@@ -563,7 +592,9 @@ async def _run(pid: str, user_id: str, only: list[int] | None = None,
         cands: dict[str, list] = {str(n): [] for n in todo}
         verdicts = st.setdefault("verdicts", {})
         pending = list(todo)
+        st["progress"] = {"total": len(todo), "drawn": 0, "checked": 0, "passed": 0}
         for rnd in range(0, MAX_ROUNDS + 1):
+            st["progress"].update(drawn=0, checked=0, working_on=len(pending))
             st["stage"], st["round"] = ("drawing" if rnd == 0 else f"fixing (round {rnd})"), rnd
             _note(pid, st, f"{st['stage']}: scenes {pending}")
             new: dict[str, str] = {}
@@ -579,6 +610,8 @@ async def _run(pid: str, user_id: str, only: list[int] | None = None,
                     new[str(n)] = iid
                     if str(n) not in chosen:
                         chosen[str(n)] = iid
+                st["progress"]["drawn"] += 1
+                _save(pid, st)
             await turn.acquire()
             for n_s, iid in new.items():
                 n = int(n_s)
@@ -589,6 +622,10 @@ async def _run(pid: str, user_id: str, only: list[int] | None = None,
                 best = max(cands[n_s], key=_rank)
                 chosen[n_s] = best["image"]
                 verdicts[n_s] = best
+                st["progress"]["checked"] += 1
+                st["progress"]["passed"] = sum(1 for m in todo if (verdicts.get(str(m)) or {}).get("must_total")
+                                               and not verdicts[str(m)].get("failed"))
+                _save(pid, st)
                 await turn.renew()
             pending = [n for n in todo if verdicts.get(str(n), {}).get("failed")]
             st["chosen"] = chosen
@@ -625,6 +662,16 @@ async def _run(pid: str, user_id: str, only: list[int] | None = None,
         st["report"] = report(st, todo)
         st.update(stage="done", running=False, finished=db.now())
         _note(pid, st, f"done: {st['report']['summary']}")
+    except asyncio.CancelledError:
+        if _shutting_down:
+            # A restart, not the person's Stop: keep it marked running so resume_all() picks
+            # it up (2026-12-07: every restart had been saving "stopped by you" and the
+            # crew never came back).
+            st.update(running=True, todo=todo, message="interrupted by a studio restart; resumes when it is back")
+        else:
+            st.update(stage="stopped", running=False, message="stopped by you")
+        _save(pid, st)
+        raise
     except Exception as exc:                                   # noqa: BLE001
         log.exception("crew run for %s failed", pid)
         st.update(stage="failed", running=False, error=str(exc)[:300])
@@ -664,6 +711,13 @@ def start(pid: str, user_id: str, only: list[int] | None = None, notes: dict[int
     after it (2026-12-06: a second "draw" during a run used to be dropped)."""
     t = _tasks.get(pid)
     if t is not None and not t.done():
+        # A run that has not reached the planner yet reads every scene fresh when it starts, so
+        # asking again for scenes it already covers (no notes) is the same job: queuing it drew
+        # them all twice (2026-12-07: ChatGPT's "retry" while Episode 5 waited behind a podcast).
+        w = _waiting.get(pid, False)
+        if w is not False and not notes and (w is None or (only and set(only) <= set(w))):
+            log.info("%s crew: already waiting to draw %s; not queued again", pid, "all" if w is None else w)
+            return False
         q = _queue(pid)
         q["user"] = user_id
         q["only"] = None if only is None or q.get("all") else sorted(set(q.get("only") or []) | set(only))
@@ -677,13 +731,42 @@ def start(pid: str, user_id: str, only: list[int] | None = None, notes: dict[int
     return True
 
 
+_waiting: dict[str, list[int] | None] = {}   # runs still waiting for the planner: scenes (None = all)
+
+
+_shutting_down = False
+
+
+def shutdown() -> None:
+    """Called at shutdown before tasks are cancelled: runs stay resumable, queues stay queued."""
+    global _shutting_down
+    _shutting_down = True
+
+
 def _drain(pid: str) -> None:
+    if _shutting_down:
+        return                                   # the queue stays saved; resume_all() drains it
     q = _queue(pid)
     if not q:
         return
     _set_queue(pid, None)
     start(pid, q["user"], None if q.get("all") else q.get("only"),
           {int(k): v for k, v in (q.get("notes") or {}).items()} or None)
+
+
+def stop(pid: str) -> bool:
+    """The person's Stop: the run ends now (finished pictures already placed stay), the queue
+    is dropped, and a restart does not resume it."""
+    _set_queue(pid, None)
+    t = _tasks.get(pid)
+    st = _state(pid)
+    was = bool((t and not t.done()) or st.get("running"))
+    if t and not t.done():
+        t.cancel()
+    if st.get("running"):
+        st.update(stage="stopped", running=False, message="stopped by you")
+        _save(pid, st)
+    return was
 
 
 def status(pid: str) -> dict:

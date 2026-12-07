@@ -6,7 +6,7 @@
   <div class="el-head">
     <div>
       <h1>Projects</h1>
-      <p class="muted">Write the story with the assistant, build it scene by scene and shot by shot, voice it, score it, mix it, export the film.</p>
+      <p class="muted">Pick a kind of video and tell us the story. The studio builds the scenes, characters, voices and pictures by itself, and tells you when it needs you.</p>
     </div>
   </div>
 
@@ -46,7 +46,7 @@
           <label class="el-seg"><input type="radio" name="aspect" value="2.39:1" title="Rendered 16:9, cropped to scope on export"><span>▬ 2.39:1 cinema</span></label>
         </div>
         <label class="el-lang" id="lang-row">Language
-          <select name="language">{% for l in ["English", "Hindi", "Spanish", "French", "German", "Portuguese", "Japanese", "Chinese"] %}<option>{{ l }}</option>{% endfor %}</select></label>
+          <select name="language">{% for l in ["English", "Hindi", "Burmese", "Spanish", "French", "German", "Portuguese", "Japanese", "Chinese"] %}<option>{{ l }}</option>{% endfor %}</select></label>
       </div>
     </details>
 
@@ -72,7 +72,7 @@
     {% for p in productions %}
     <a class="el-card" href="/edit/{{ p.id }}" data-id="{{ p.id }}" data-title="{{ p.title }}" data-kind="{{ p.kind }}">
       <div class="el-thumb">{% if p.thumb %}<img src="{{ p.thumb }}" alt="" loading="lazy">{% else %}<span>{{ icons[p.kind] }}</span>{% endif %}</div>
-      <div class="el-meta"><b>{{ p.title }}</b><span>{{ icons[p.kind] }} {{ {"film": "Film", "podcast": "Podcast", "cut": "Cut"}[p.kind] }} · {{ p.shots }} shot{{ "" if p.shots == 1 else "s" }} · {{ p.updated }}</span>
+      <div class="el-meta">{% if p.turn and p.turn.who in ("you", "studio", "done") %}<em class="el-turn t-{{ p.turn.who }}" title="{{ {'you': 'Needs you', 'studio': 'Nothing needed from you: the studio is working', 'done': 'Done'}[p.turn.who] }}">{{ {'you': '👉 Your turn: ', 'studio': '⏳ Studio working: ', 'done': '✓ '}[p.turn.who] }}{{ p.turn.what }}</em>{% endif %}<b>{{ p.title }}</b><span>{{ icons[p.kind] }} {{ {"film": "Film", "podcast": "Podcast", "cut": "Cut"}[p.kind] }} · {{ p.shots }} shot{{ "" if p.shots == 1 else "s" }} · {{ p.updated }}</span>
         <button class="el-del" type="button" data-del="{{ p.id }}" title="Delete this production" aria-label="Delete {{ p.title }}">🗑 Delete</button></div>
     </a>
     {% endfor %}
@@ -248,7 +248,8 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
       next = (r) => r.editor_path || `/edit/${r.project_id}`;
     } else {
       body = {title: title || (text.split(/[.!?\n]/)[0] || "Untitled production").slice(0, 80), story: text,
-              aspect: d.get("aspect"), format: fmt, answers};
+              aspect: d.get("aspect"), format: fmt,
+              answers: Object.assign({}, answers, !document.getElementById("lang-row").hidden && d.get("language") ? {language: d.get("language")} : {})};
       next = (r) => `/edit/${r.id}`;
     }
     go.disabled = true; hint.textContent = "Creating…";

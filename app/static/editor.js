@@ -79,7 +79,7 @@
       if (!sel.shot) sel.shot = sceneShots(sel.scene)[0]?.id || null;
       if (sel.clip && !clipById(sel.clip)) sel.clip = null;
       if (changed || force) paint();
-      else { paintRender(); paintStopAI(); if (S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status)))) { if (!Player.playing) paintStage(); if (!typing()) paintInspector(); } }
+      else { paintRender(); paintStopAI(); paintLocks(); if (S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status)))) { if (!Player.playing) paintStage(); if (!typing()) paintInspector(); } }
     } catch (e) { console.warn(e); }
     const busy = S && (Object.keys(FO.up).length || S.footage?.items.some((i) => ["preparing", "analysing", "watching"].includes(i.status)) || ["queued", "music", "watching", "planning", "applying"].includes(S.footage?.cut?.status) || S.shots.some((s) => ["footage", "photo"].includes(s.make) && s.status === "pending") || ["running", "queued"].includes(S.status) || S.shots.some((s) => s.auto) || S.clips.some((c) => c.status === "pending" || (c.status === "script" && c.auto)) || S.export.status === "running" || S.proposals.some((p) => p.options.some((o) => !["succeeded", "failed", "gone"].includes(o.status))));
     timer = setTimeout(load, busy ? 2000 : 6000);
@@ -127,19 +127,20 @@
     const allPics = p.pictures_done + p.pictures_pending;
     const frac = Math.max(fracShots, allPics ? p.pictures_done / allPics : 0);
     const st = p.stages || {};
-    const what = looks ? `⚠ Waiting for you to choose ${looks === 1 ? "a character" : "the characters"}: ${esc(p.waiting_for_looks.join(", "))}`
+    const crew = p.crew;
+    const what = crew && !looks ? `🎬 ${esc(crew.label)}` : looks ? `⚠ Waiting for you to choose ${looks === 1 ? "a character" : "the characters"}: ${esc(p.waiting_for_looks.join(", "))}`
       : (st.continuity || st.refs) && !p.pictures_done ? "🖼 Preparing — characters, places and the plan for each shot"
       : "🖼 Drawing shot pictures";
     const eta = p.eta_s ? (p.eta_s < 90 ? "about a minute left" : `about ${Math.round(p.eta_s / 60)} min left`) : "";
     const since = p.since ? Math.max(0, Math.round((S.now - p.since) / 60)) : null;
-    const mini = `${looks ? "⚠ choose looks" : `🖼 ${p.pictures_done}/${p.pictures_done + p.pictures_pending}`}${eta && !looks ? " · " + eta.replace("about ", "").replace(" left", "") : ""}`;
+    const mini = crew && !looks ? `🎬 ${crew.stage === "drawing" || (crew.stage || "").startsWith("fixing") ? `${crew.drawn}/${crew.working_on} drawn` : "planning"}` : `${looks ? "⚠ choose looks" : `🖼 ${p.pictures_done}/${p.pictures_done + p.pictures_pending}`}${eta && !looks ? " · " + eta.replace("about ", "").replace(" left", "") : ""}`;
     el.classList.toggle("open", !!progressOpen);
     el.classList.toggle("ask", !!looks);
     el.title = looks ? "Choose the characters' looks to continue" : "What is being made — click for details";
     el.innerHTML = `<span class="mini">${mini}</span><div class="full"><div class="t">${what}<span class="x" title="Make it small">✕</span></div>
       <div class="bar ${looks ? "" : "live"}"><i style="width:${Math.round(Math.max(0.04, frac) * 100)}%"></i></div>
-      <div class="m">${p.shots_done} of ${p.shots_total} shots ready · ${p.pictures_done} picture${p.pictures_done === 1 ? "" : "s"} drawn${eta && !looks ? " · " + eta : ""}${p.queue > 1 && !looks ? ` · the GPU is working through ${p.queue} jobs` : ""}${since != null ? ` · started ${since} min ago` : ""}</div>
-      ${looks ? `<button type="button" class="ed-btn sm gold" id="pc-looks">Choose looks</button>` : ""}</div>`;
+      <div class="m">${crew && !looks ? `The picture crew: ${crew.total} scene${crew.total === 1 ? "" : "s"} · ${crew.drawn} drawn and ${crew.checked} checked this round · ${crew.passed} pass every check${since != null ? ` · started ${since} min ago` : ""}. Pictures appear on the scenes when the crew finishes.` : `${p.shots_done} of ${p.shots_total} shots ready · ${p.pictures_done} picture${p.pictures_done === 1 ? "" : "s"} drawn${eta && !looks ? " · " + eta : ""}${p.queue > 1 && !looks ? ` · the GPU is working through ${p.queue} jobs` : ""}${since != null ? ` · started ${since} min ago` : ""}`}</div>
+      ${looks ? `<button type="button" class="ed-btn sm" id="pc-looks">Choose looks</button>` : ""}</div>`;
     if ($("pc-looks")) $("pc-looks").onclick = () => { const r = S.refs.find((x) => p.waiting_for_looks.includes(x.name)); if (r) refModal(r); };
   }
   function paint() {
@@ -158,10 +159,11 @@
     const foBtn = document.querySelector('.ed-views [data-view="footage"]');
     if (foBtn) foBtn.hidden = !(S.format === "footage" || (S.footage?.items || []).length || view === "footage");
     if ($("tpl-btn")) { $("tpl-btn").hidden = S.footage?.cut?.status !== "done"; $("tpl-btn").onclick = () => Tpl.open(); }
+    paintLocks();
     $("applies").checked = S.agent_applies;
     if ($("wait-cast")) $("wait-cast").checked = S.wait_for_cast;
     if ($("refs-approve")) $("refs-approve").hidden = !(S.wait_for_cast && S.refs.some((r) => r.kind === "character" && r.approved === false));
-    if ($("img-model") && document.activeElement !== $("img-model")) $("img-model").innerHTML = IMG_MODELS.filter(([v]) => v !== "qwen-image-edit-2511").map(([v, t]) => `<option value="${v}" ${v === (S.image_model || "") ? "selected" : ""}>${v ? t : "Auto (klein + Qwen mix)"}</option>`).join("");
+    if ($("img-model") && document.activeElement !== $("img-model")) $("img-model").innerHTML = IMG_MODELS.filter(([v]) => v !== "qwen-image-edit-2511").map(([v, t]) => `<option value="${v}" ${v === (S.image_model || "") ? "selected" : ""}>${v ? t : "Auto (MiniMax H3; Nemotron for busy scenes)"}</option>`).join("");
     const d = String(S.mix.duck_db <= -0.5 ? Math.round(S.mix.duck_db) : 0);
     if (![...$("duck").options].some((o) => o.value === d)) $("duck").insertAdjacentHTML("beforeend", `<option value="${d}">${d} dB</option>`);
     $("duck").value = d;
@@ -213,7 +215,8 @@
   async function renderShots(ids, what) {
     try {
       const r = await api(`/api/editor/${PID}/render`, Object.assign({step: "videos"}, ids ? {shot_ids: ids} : {}));
-      if (!r.rendering) toast(r.need_pictures ? `${r.need_pictures === 1 && ids?.length === 1 ? "This shot needs" : r.need_pictures + " shot(s) need"} a picture first — use 🖼 Draw pictures` : "Nothing to render");
+      if (!r.rendering) toast(r.need_pictures ? `${r.need_pictures === 1 && ids?.length === 1 ? "This shot needs" : r.need_pictures + " shot(s) need"} a picture first; the studio draws them first` : "Nothing to render");
+      if (!r.rendering && r.need_pictures) drawPictures(null);
       else toast(`Making ${what || r.rendering + " video(s)"}` + (r.need_pictures ? ` · ${r.need_pictures} shot(s) skipped: no picture yet` : ""));
       load(true); return r;
     } catch (e) { toast(e.message); }
@@ -221,7 +224,7 @@
   async function drawPictures(ids) {
     try {
       const r = await api(`/api/editor/${PID}/render`, Object.assign({step: "pictures"}, ids ? {shot_ids: ids} : {}));
-      toast(r.making_pictures ? `Drawing pictures for ${r.making_pictures} shot(s) — characters and places first. No videos until you press 🎬 Make videos.` : "Every shot already has its picture");
+      toast(r.making_pictures ? `Drawing pictures for ${r.making_pictures} shot(s): characters and places first, then each scene, checked and fixed. Nothing needed from you meanwhile.` : "Every shot already has its picture");
       load(true); return r;
     } catch (e) { toast(e.message); }
   }
@@ -261,9 +264,131 @@
     if (voicing) return {label: "🎙 Voicing lines…", title: "Lines are being voiced", disabled: true};
     return {done: true};
   }
+
+  // ---------------------------------------------------------------- the workflow bar
+  // 2026-12-06, the person: "redesign the UI/UX to align with workflow and also be very clear to
+  // the user if their intervention is required or not". ONE line says whose turn it is: "Your
+  // turn" (one button that does exactly that step) or "Nothing needed from you" (what the studio
+  // is doing, how far along). Under it, the production's steps in order, each done / the studio
+  // is working / your turn / later. The old top-bar next-step button is folded into it.
+  function flowModel(needPic, canVideo, busy) {
+    if (ED.dataset.library) return null;
+    const a = S.ai || {}, p = S.progress || null, crew = p && p.crew;
+    const ap = S.autopilot || {};
+    const flagged = S.shots.filter((s) => s.picture && s.opts && s.opts._needs_help);
+    const looksWait = S.wait_for_cast ? S.refs.filter((r) => r.kind === "character" && r.approved === false && r.image) : [];
+    const chars = S.refs.filter((r) => r.kind === "character");
+    const charsDrawing = chars.some((r) => r.image_pending || (!r.image && (p || a.shots_waiting)));
+    const unvoiced = S.clips.filter((c) => c.status === "script" && !c.auto).length;
+    const voicing = a.voicing > 0;
+    const hasLines = S.clips.some((c) => ["script", "pending"].includes(c.status) || c.track === "dialogue");
+    const exp = S.export || {};
+    const pod = S.podcast?.active;
+    const st = (state, hint) => ({state, hint});
+    let steps;
+    if (S.format === "footage") {
+      const cutBusy = ["queued", "music", "watching", "planning", "applying"].includes(S.footage?.cut?.status);
+      steps = [
+        {key: "footage", label: "Your footage", ...(S.footage?.items?.length ? st("done") : st("you", "add your videos, photos and a song"))},
+        {key: "cut", label: "The cut", ...(cutBusy ? st("work", "the studio is watching and cutting") : S.shots.length ? st("done") : st(S.footage?.items?.length ? "you" : "later", "make the cut"))},
+        {key: "export", label: "Export", ...(exp.status === "running" ? st("work", "mixing") : exp.url ? st("done")
+          : S.shots.length && !cutBusy && S.shots.some((s) => !s.clip) ? st("work", `finishing the shots (${S.shots.filter((s) => s.clip).length}/${S.shots.length}); the film is mixed by itself after`)
+          : st(S.shots.length && !cutBusy ? "you" : "later", "export the film"))},
+      ];
+    } else {
+      const picsState = !S.shots.length ? st("later")
+        : crew ? st("work", crew.label)                       // the crew checks and fixes pictures that exist too
+        : !needPic ? st("done")
+        : (p || crew) && !looksWait.length ? st("work", crew ? crew.label : "drawing the shot pictures")
+        : looksWait.length ? st("later", "after you choose the looks") : st("you", `${needPic} shot${needPic === 1 ? "" : "s"} without a picture`);
+      steps = [
+        {key: "story", label: "Story", ...(S.story ? st("done") : st("you", "write or paste the story"))},
+        {key: "cast", label: "Characters", ...(!chars.length ? st(S.shots.length ? "skip" : "later", "none in this production")
+          : looksWait.length ? st("you", `choose how ${looksWait.map((r) => r.name).join(", ")} look${looksWait.length === 1 ? "s" : ""}`)
+          : charsDrawing ? st("work", "drawing the characters") : st("done"))},
+        {key: "scenes", label: pod ? "Podcast" : "Scenes", ...(pod ? st("work", "the podcast is being written and voiced") : S.shots.length ? st("done")
+          : a.agent || (ap.on && !ap.paused && !ap.note && S.story) ? st("work", "building the scenes and lines from your story") : st(S.story ? "you" : "later", S.story ? "build the scenes from the story" : "write the story"))},
+        {key: "pictures", label: "Pictures", ...picsState},
+        {key: "voices", label: "Voices", ...(!hasLines ? (ap.on && ap.built && S.shots.length ? st("skip", "no spoken lines in this story") : st(S.shots.length ? "skip" : "later", "no spoken lines yet: 📝 Add lines puts the story's dialogue in")) : voicing ? st("work", "voicing the lines")
+          : unvoiced ? st("you", `${unvoiced} line${unvoiced === 1 ? "" : "s"} not voiced`) : st("done"))},
+        {key: "videos", label: "Videos", ...(busy ? st("work", S.message || "making the videos") : !S.shots.length || needPic || crew || voicing ? st("later", crew ? "after the picture crew finishes" : voicing ? "after the lines are voiced (talking shots need the voices first)" : "")
+          : canVideo ? st("you", `look at the pictures, then make the videos (${canVideo} shot${canVideo === 1 ? "" : "s"})`) : st("done"))},
+        {key: "export", label: "Export", ...(exp.status === "running" ? st("work", "mixing the film") : exp.url ? st("done")
+          : S.shots.length && !needPic && !canVideo && !busy ? st("you", "mix and download the film") : st("later"))},
+      ];
+    }
+    const work = steps.filter((x) => x.state === "work");
+    const next = nextStep(needPic, canVideo, busy);
+    let head;
+    const youStep = steps.find((x) => x.state === "you");
+    const blocking = youStep && (!work.length || steps.indexOf(youStep) < steps.indexOf(work[0]));
+    if (ap.paused) head = {kind: "you", title: "Paused: you pressed Stop", sub: "Press Continue and the studio carries on from where it stopped.",
+      action: {label: "▶ Continue", title: "Let the studio carry on", run: async () => { try { await api(`/api/editor/${PID}/autopilot`, {}); toast("Carrying on"); load(true); } catch (e) { toast(e.message); } }}};
+    else if (ap.note && !work.length) head = {kind: "you", title: "Your turn: the studio needs a hand", sub: ap.note, action: next && !next.done && !next.disabled ? next : null};
+    else if (blocking && next && !next.done && !next.disabled) head = {kind: "you", title: `Your turn: ${youStep.hint || youStep.label}`, action: next,
+      sub: youStep.key === "videos" ? (flagged.length ? `The picture checker flagged ${flagged.length} scene${flagged.length === 1 ? "" : "s"} (${flagged.map((s) => "shot " + String(s.n || "").padStart(2, "0")).join(", ")}): open ${flagged.length === 1 ? "it" : "them"} to see why, ask the Agent tab to fix ${flagged.length === 1 ? "it" : "them"}, or keep ${flagged.length === 1 ? "it" : "them"} as ${flagged.length === 1 ? "it is" : "they are"}. Making videos uses the GPU.` : "Every picture passed the checks. Making videos uses the GPU; nothing is made until you press it.") : ""};
+    else if (work.length) {
+      const since = (p && p.since) ? Math.max(0, Math.round((S.now - p.since) / 60)) : null;
+      const extra = crew ? `${crew.drawn}/${crew.working_on} drawn this round · ${crew.passed}/${crew.total} pass every check` :
+        p ? `${p.pictures_done} picture${p.pictures_done === 1 ? "" : "s"} drawn${p.eta_s ? ` · about ${Math.max(1, Math.round(p.eta_s / 60))} min left` : ""}` : "";
+      head = {kind: "work", title: "Nothing needed from you right now",
+        sub: work.map((x) => x.hint || x.label).join(" · ") + (extra ? ` — ${extra}` : "") + (since != null ? ` · started ${since} min ago` : "") + ". You can close this page; the studio keeps going.",
+        also: youStep && next && !next.done && !next.disabled ? next : null};
+    } else if (next && next.done) head = {kind: "done", title: exp.url ? "Done: your film is exported" : "Everything is ready: export the film",
+      action: exp.url ? null : {label: "⤓ Export", run: () => $("export").click()}};
+    else if (youStep && next && !next.done) head = {kind: "you", title: `Your turn: ${youStep.hint || youStep.label}`, action: next};
+    else head = {kind: "idle", title: "Nothing to do yet"};
+    return {steps, head};
+  }
+  // Buttons that would start, or start again, something already running are greyed out, and
+  // their tooltip says why and when they come back (2026-12-06, the person: "shouldn't we disable
+  // the button like build shots if something is ongoing?").
+  function paintLocks() {
+    if (ED.dataset.library) return;
+    const a = S.ai || {};
+    const podding = S.podcast?.active ? "the podcast is still being made; it builds the scenes, shots and lines itself" : "";
+    const building = podding || (a.agent ? "the assistant is working on this production; this comes back when it finishes" : "");
+    const drawing = (S.progress || a.pictures || a.shots_waiting || a.crew) ? "the studio is drawing the pictures; this comes back when they are done" : "";
+    const rendering = a.rendering ? "the videos are being made; this comes back when they are done" : "";
+    const voicing = a.voicing ? "the lines are being voiced right now" : "";
+    const cutting = ["queued", "music", "watching", "planning", "applying"].includes(S.footage?.cut?.status) ? "the cut is being made right now" : "";
+    const lock = (id, why) => {
+      const b = $(id); if (!b) return;
+      if (why) { if (b.dataset.t == null) b.dataset.t = b.title || ""; b.disabled = true; b.title = "Not now: " + why; }
+      else if (b.dataset.t != null) { b.title = b.dataset.t; delete b.dataset.t; }
+    };
+    lock("story-build", building || drawing || rendering);
+    lock("story-lines", building); lock("add-lines", building); lock("stage-ask", building); lock("stage-add", building);
+    lock("stage-gen", drawing); lock("refs-gen", drawing || building);
+    lock("draw-missing", drawing || building || rendering);
+    lock("render-missing", podding || rendering || drawing);
+    lock("voice-all", voicing); lock("refs-voices", voicing);
+    lock("fo-make", cutting);
+    lock("lively-all", voicing);
+  }
+  let flowRun = null, flowAlso = null;
+  function paintFlow(needPic, canVideo, busy) {
+    const el = $("flow"); if (!el) return;
+    const m = flowModel(needPic, canVideo, busy);
+    if (!m) { el.hidden = true; return; }
+    el.hidden = false;
+    const h = m.head;
+    flowRun = h.action && h.action.run || null; flowAlso = h.also && h.also.run || null;
+    const icon = {you: "👉", work: "⏳", done: "✅", idle: "·"}[h.kind];
+    const mark = {done: "✓", work: "", you: "!", later: "", skip: "–"};
+    el.className = `ed-flow k-${h.kind}`;
+    el.innerHTML = `<div class="fl-head" role="status" aria-live="polite"><span class="fl-i">${icon}</span><div class="fl-t"><b>${esc(h.title)}</b>${h.sub ? `<span title="${esc(h.sub)}">${esc(h.sub)}</span>` : ""}</div>
+      ${h.action ? `<button type="button" class="ed-btn sm gold fl-go" id="fl-go" title="${esc(h.action.title || "")}">${esc(h.action.label)}</button>` : ""}
+      ${h.also ? `<button type="button" class="ed-btn sm outline fl-also" id="fl-also" title="${esc(h.also.title || "")}">Meanwhile: ${esc(h.also.label)}</button>` : ""}</div>
+      <ol class="fl-steps" aria-label="Steps">${m.steps.map((x, i) => `<li class="s-${x.state}" title="${esc(x.label + ": " + ({done: "done", work: "the studio is working on it", you: "needs you", later: "later", skip: "optional"}[x.state]) + (x.hint ? " — " + x.hint : ""))}"><span class="d">${x.state === "work" ? '<i class="spin"></i>' : mark[x.state] || i + 1}</span><span class="l">${esc(x.label)}</span></li>`).join("")}</ol>`;
+    if ($("fl-go")) $("fl-go").onclick = () => { if (flowRun) flowRun(); };
+    if ($("fl-also")) $("fl-also").onclick = () => { if (flowAlso) flowAlso(); };
+  }
   let nextRun = null;
   function paintNextStep(needPic, canVideo, busy) {
+    paintFlow(needPic, canVideo, busy);
     const b = $("next-step"); if (!b) return;
+    if ($("flow")) { b.hidden = true; return; }   // the workflow bar carries the action now
     const st = nextStep(needPic, canVideo, busy);
     if (!st) { b.hidden = true; nextRun = null; return; }
     b.hidden = false;
@@ -281,6 +406,7 @@
     if (a.pictures) parts.push(`${a.pictures} picture(s) being made`);
     if (a.shots_waiting) parts.push(`${a.shots_waiting} shot(s) being prepared`);
     if (a.voicing) parts.push(`${a.voicing} line(s) being voiced`);
+    if (a.crew) parts.push("the picture crew (drawing and checking scene pictures)");
     if (a.agent) parts.push(`the agent (${a.agent})`);
     return parts;
   }
@@ -308,7 +434,17 @@
         return true;
       });
   };
-  $("export").onclick = () => openExport();
+  // One click (2026-12-06 audit: Export opened a box whose only real button was "Mix the film").
+  // With every video made and nothing mixed yet, the click mixes; the box shows the result after.
+  $("export").onclick = async () => {
+    const ex = S.export || {};
+    const ready = S.shots.length && S.shots.every((s) => s.clip);
+    if (ready && !ex.url && ex.status !== "running") {
+      try { await api(`/api/editor/${PID}/export`, {}); toast("Mixing the film: about a minute. ⤓ Export shows it when it is ready."); load(true); } catch (e) { toast(e.message); }
+      return;
+    }
+    openExport();
+  };
   const more = (open) => { $("more-menu").hidden = !open; $("more-btn").setAttribute("aria-expanded", String(open)); };
   $("more-btn").onclick = (e) => { e.stopPropagation(); more($("more-menu").hidden); };
   document.addEventListener("click", (e) => { if (!e.target.closest(".ed-more")) more(false); });
@@ -328,7 +464,7 @@
     const ex = S.export;
     const missing = S.shots.filter((s) => !s.clip), stale = S.shots.filter((s) => s.clip && s.status !== "done");
     modal(`<h2>Mix &amp; export</h2>
-      <p class="ed-note" style="font-size:.84rem">Joins the shots' clips as they are and mixes the timeline over them — dialogue, ambience and music with their levels, fades and ducking. It never runs the video model: a quick mix on the CPU.</p>
+      <p class="ed-note" style="font-size:.84rem">Joins the shots' videos and mixes the voices, ambience and music over them. Takes about a minute.</p>
       ${missing.length ? `<p style="color:var(--warn);font-size:.84rem">${missing.length} shot(s) have no clip yet and appear as their still picture: ${missing.slice(0, 6).map((s) => esc(s.title || "shot " + s.n)).join(", ")}${missing.length > 6 ? "…" : ""}.</p>` : ""}
       ${stale.length ? `<p class="ed-note" style="font-size:.8rem">${stale.length} shot(s) changed since they were rendered; their existing clip is used.</p>` : ""}
       ${ex.status === "failed" ? `<p style="color:var(--bad);font-size:.84rem">Last export failed: ${esc(ex.error)}</p>` : ""}
@@ -349,7 +485,7 @@
   function paintStory() {
     const tx = (S.story || "").replace(/[#*_`>]/g, "").trim();
     $("story-card").innerHTML = (tx ? `<div class="tx">${esc(tx.slice(0, 600))}</div>` : `<div>No story yet. Write or paste it here, or develop it with the agent.</div>`)
-      + `<div class="acts"><button class="ed-btn sm" id="story-build" type="button" title="The agent builds the scenes and shots from the story">✨ Build shots</button>${S.shots.length && !S.clips.some((c) => c.track === "dialogue") ? `<button class="ed-btn sm gold" id="story-lines" type="button" title="The agent puts the story's dialogue and narration under the shots, then they are voiced">📝 Add lines</button>` : ""}</div>`;
+      + `<div class="acts"><button class="ed-btn sm" id="story-build" type="button" title="The agent builds the scenes and shots from the story${S.shots.length ? " again" : ""}">✨ ${S.shots.length ? "Rebuild shots" : "Build shots"}</button>${S.shots.length && !S.clips.some((c) => c.track === "dialogue") ? `<button class="ed-btn sm" id="story-lines" type="button" title="The agent puts the story's dialogue and narration under the shots, then they are voiced">📝 Add lines</button>` : ""}</div>`;
     if ($("story-lines")) $("story-lines").onclick = (e) => { e.stopPropagation(); addLines(); };
     $("story-build").onclick = (e) => { e.stopPropagation(); if (!tx) { storyModal(); return; }
       scope = "story"; paintScope(); setTab("agent");
@@ -366,6 +502,7 @@
       async (act) => {
         if (act === "close") return true;
         try { await api(`/api/editor/${PID}/settings`, {story: $("story-text").value}); toast("Story saved"); load(true); } catch (e) { toast(e.message); return false; }
+        if (act === "build" && S.podcast?.active) { toast("Story saved. The podcast is still being made; it builds the scenes and shots itself."); return true; }
         if (act === "build") { scope = "story"; paintScope(); setTab("agent"); chatSend("Define all the scenes and their shots."); }
         return true;
       });
@@ -676,7 +813,7 @@
       $("lib-list").innerHTML = items.length ? items.map((x) => `<button type="button" class="ed-libitem" data-lib="${x.ref_id}">
           <span class="th">${x.image ? `<img src="${esc(x.image)}" alt="" loading="lazy">` : ({character: "👤", location: "🏛", prop: "🗝", style: "🎨", voice: "🎙"}[x.kind] || "📌")}</span>
           <span class="tx"><b>${esc(x.name)}</b>${x.here ? ` <i>· already here (fills it in)</i>` : ""}<small>${esc(x.production)} · ${esc(x.kind)}${x.voice ? " · 🎙" : ""}</small><small>${esc((x.description || "").slice(0, 140))}</small></span></button>`).join("")
-        : `<div class="ed-note">${$("lib-q").value.trim() ? "Nothing matches." : "No characters in your other productions yet."}</div>`;
+        : `<div class="ed-note">${$("lib-q").value.trim() ? "Nothing matches." : "Nothing in your other productions yet."}</div>`;
     };
     let t = null; $("lib-q").oninput = () => { clearTimeout(t); t = setTimeout(paint, 250); };
     $("lib-list").onclick = (e) => { const b = e.target.closest("[data-lib]"); if (!b) return; b.classList.toggle("on"); const n = document.querySelectorAll("#lib-list .on").length; $("lib-add").disabled = !n; $("lib-add").textContent = n ? `Add ${n}` : "Add"; };
@@ -696,7 +833,9 @@
   function paintStage(at) {
     const sh = at || shotById(sel.shot);
     const st = $("stage");
-    if (!sh) { $("frametools").hidden = true; st.innerHTML = `<div class="empty"><b>This scene has no shots yet</b>Add one below, or ask the agent to break the scene into shots.<br><br><button class="ed-btn gold" id="stage-add">＋ Add a shot</button> <button class="ed-btn" id="stage-ask">✨ Ask the agent</button></div>`;
+    const building = !S.shots.length && ((S.ai || {}).agent || (S.autopilot && S.autopilot.on && !S.autopilot.paused && !S.autopilot.note && S.story));
+    if (!sh && building) { $("frametools").hidden = true; st.innerHTML = `<div class="empty"><b>✨ Building the scenes from your story…</b><span>About 2 minutes. Nothing needed from you: the characters, voices and pictures follow by themselves.</span><div class="row"><span class="spin"></span></div></div>`; return; }
+    if (!sh) { $("frametools").hidden = true; st.innerHTML = `<div class="empty"><b>This scene has no shots yet</b>Ask the agent to break the scene into shots, or add one yourself.<br><br><button class="ed-btn" id="stage-add">＋ Add a shot</button> <button class="ed-btn" id="stage-ask">✨ Ask the agent</button></div>`;
       $("stage-add").onclick = addShot; $("stage-ask").onclick = () => { setTab("agent"); scope = "scene"; paintScope(); chatSend("Define the shots this scene should have."); }; return; }
     if (preview && preview.shot === sh.id) {
       st.innerHTML = `<div class="ed-frame" id="frame"><img src="${esc(preview.url)}" alt="picture option"></div><span class="ed-badge">✦ Option ${preview.n} of ${preview.of} — preview</span>
@@ -743,9 +882,10 @@
       // Being drawn already: say so, and offer no "Generate" (pressing it started duplicates).
       const step = {continuity: "checking how it follows the previous shot", refs: "drawing its characters and places first",
         looks: "waiting for you to choose the characters", picture: "drawing two options; the assistant picks the better one",
-        render: "picture ready"}[sh.auto] || "in progress";
+        render: "picture ready",
+        crew: "the picture crew is on it, nothing needed from you. Each picture is checked against the story and the characters, and fixed, before it lands here"}[sh.auto] || "in progress";
       st.innerHTML = `<div class="empty"><b>${sh.auto === "looks" ? "⚠ Waiting for your character choice" : "🖼 Drawing this shot's picture…"}</b><span>${esc(step.charAt(0).toUpperCase() + step.slice(1))}.${S.progress && S.progress.eta_s && sh.auto !== "looks" ? ` The whole batch: about ${Math.max(1, Math.round(S.progress.eta_s / 60))} min.` : ""}</span>
-        ${sh.auto === "looks" ? `<div class="row"><button class="ed-btn gold" id="stage-looks">Choose looks</button></div>` : `<div class="row"><span class="spin"></span></div>`}</div>${mk}`;
+        ${sh.auto === "looks" ? `<div class="row"><button class="ed-btn" id="stage-looks">Choose looks</button></div>` : `<div class="row"><span class="spin"></span></div>`}</div>${mk}`;
       if ($("stage-looks")) $("stage-looks").onclick = () => { const r = S.refs.find((x) => (S.progress?.waiting_for_looks || []).includes(x.name)); if (r) refModal(r); };
     } else if (!sh.needs_picture) {
       const why = {recast: "The action comes from the video: its frame is redrawn with your characters when the video is made (or now, with 🖼).", restyle: "The action comes from the video: its frame is redrawn with the change when the video is made (or now, with 🖼).", motion: "The moves come from the video and the character's own picture says who performs.", perform: "The video is made from the characters' and places' pictures (and reference videos)."}[sh.make] || "";
@@ -754,8 +894,8 @@
       $("stage-gen").onclick = () => { setTab("shot"); genOpen = "image"; paintInspector(); $("pane-shot").scrollTop = 0; };
       $("stage-up").onclick = () => uploadPicture(sh.id);
     } else {
-      st.innerHTML = `<div class="empty"><b>No picture for this shot yet</b><span>Make options from its description and references, upload your own, or ask the agent.</span>
-        <div class="row"><button class="ed-btn gold" id="stage-gen">🖼 Generate picture options</button><button class="ed-btn" id="stage-up">⤒ Upload</button></div></div>${mk}`;
+      st.innerHTML = `<div class="empty"><b>No picture for this shot yet</b><span>${S.shots.some((x) => x.auto) ? "The studio is drawing the pictures; this one comes with them." : "The studio draws it with the others (🖼 Draw pictures in the status line). Or make options for just this shot, or upload your own."}</span>
+        <div class="row"><button class="ed-btn" id="stage-gen">🖼 Generate picture options</button><button class="ed-btn" id="stage-up">⤒ Upload</button></div></div>${mk}`;
       $("stage-gen").onclick = () => { setTab("shot"); genOpen = "image"; paintInspector(); $("pane-shot").scrollTop = 0; setTimeout(() => $("g-prompt")?.focus(), 50); };
       $("stage-up").onclick = () => uploadPicture(sh.id);
     }
@@ -894,8 +1034,8 @@
     const x = (t) => (t - a) * TL.pps;
     const unvoiced = S.clips.filter((c) => c.status === "script" && !c.auto).length;
     const noLines = S.shots.length && !S.clips.some((c) => c.track === "dialogue");
-    $("tl-time").innerHTML = `${fmt(a)} – ${fmt(b)}` + (unvoiced ? ` <button class="ed-btn sm gold" id="voice-all" type="button" title="Voice all ${unvoiced} line(s)">🎙 Voice ${unvoiced}</button>`
-      : noLines && S.story ? ` <button class="ed-btn sm gold" id="add-lines" type="button" title="The agent puts the story's dialogue and narration under the shots, then they are voiced">📝 Add lines</button>` : "");
+    $("tl-time").innerHTML = `${fmt(a)} – ${fmt(b)}` + (unvoiced ? ` <button class="ed-btn sm" id="voice-all" type="button" title="Voice all ${unvoiced} line(s)">🎙 Voice ${unvoiced}</button>`
+      : noLines && S.story ? ` <button class="ed-btn sm" id="add-lines" type="button" title="The agent puts the story's dialogue and narration under the shots, then they are voiced">📝 Add lines</button>` : "");
     if ($("add-lines")) $("add-lines").onclick = addLines;
     if ($("voice-all")) $("voice-all").onclick = voiceAll;
     const step = [0.5, 1, 2, 5, 10, 15, 30, 60, 120].find((s) => s * TL.pps >= 46) || 300;
@@ -1262,7 +1402,7 @@
         <option value="prev_last" ${sh.start_from === "prev_last" ? "selected" : ""} ${S.shots[0]?.id === sh.id ? "disabled" : ""}>Last frame of the previous shot (continuous)</option></select></label>
       <label class="ed-field">Prompt — what moves, how the camera moves<textarea data-f="prompt" rows="4" placeholder="What moves, and how the camera moves…">${esc(sh.prompt)}</textarea></label>
       ${(sh.opts || {}).dp && sh.opts.dp.camera ? `<details class="ed-polish"><summary>🎥 Director of photography</summary><pre>${esc(sh.opts.dp.camera)}</pre>${sh.opts.dp.reason ? `<div class="ed-note">Why: ${esc(sh.opts.dp.reason)}</div>` : ""}<div class="ed-note">The picture is drawn this way. To change it, tell the assistant what you want (e.g. “her close-ups should look into the lens”), or lock the scene to keep it as it is.</div></details>` : ""}
-      ${(sh.opts || {})._polish ? `<details class="ed-polish"><summary>Prompt sent to the video model · written by the local ${esc(S.planner || "27B")}</summary><pre>${esc(sh.opts._polish.prompt)}${sh.opts._polish.motion_prompt ? "\n\nMotion: " + esc(sh.opts._polish.motion_prompt) : ""}</pre><div class="ed-note">From the last render. It is written again when you change this shot.</div></details>` : `<div class="ed-note" style="margin:-4px 0 8px">At render, the local planner model rewrites this into the final prompt for the video model.</div>`}
+      ${(sh.opts || {})._polish ? `<details class="ed-polish"><summary>What the studio asks the video model for</summary><pre>${esc(sh.opts._polish.prompt)}${sh.opts._polish.motion_prompt ? "\n\nMotion: " + esc(sh.opts._polish.motion_prompt) : ""}</pre><div class="ed-note">From the last render. It is written again when you change this shot.</div></details>` : `<div class="ed-note" style="margin:-4px 0 8px">At render, the local planner model rewrites this into the final prompt for the video model.</div>`}
       <div class="ed-group"><h3>In this shot <span class="c ed-note">characters, places, objects</span></h3>
         ${S.refs.length ? `<div class="ed-chips">${refChips}</div>` : `<div class="ed-note">No references yet. <a href="#" id="ins-addref" style="color:var(--gold)">Add a character or place</a> so it stays consistent across shots.</div>`}</div>
         ${wearBlock(sh)}
@@ -1290,7 +1430,7 @@
       <div class="ed-row2"><label class="ed-field">Options<select id="g-count"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label>
       <label class="ed-field">Model<select id="g-model">${modelOptions("")}</select></label></div>
       <div class="acts"><button class="ed-btn gold" data-go="image">Generate options</button></div><div class="ed-note">Uses this shot's references as source pictures. You pick one under Proposed changes.</div></div>`;
-    if (key === "video") return `<div class="ed-genform"><div class="ed-note">${MAKE[sh.make][0]} · ${sh.seconds} s · about ${Math.ceil(sh.seconds / 5 * 2)} min of GPU. ${!sh.picture && sh.start_from !== "prev_last" ? "No picture yet: draw it first (🖼 Pictures)." : sh.start_from === "prev_last" ? "Opens on the previous shot's last frame." : ""} ${!sh.prompt ? "<b style='color:var(--warn)'>Needs a prompt.</b>" : ""}</div>
+    if (key === "video") return `<div class="ed-genform"><div class="ed-note">${MAKE[sh.make][0]} · ${sh.seconds} s · about ${Math.ceil(sh.seconds / 5 * 2)} min of GPU. ${!sh.picture && sh.start_from !== "prev_last" ? "No picture yet: the studio draws it first (🖼 Draw pictures in the status line)." : sh.start_from === "prev_last" ? "Opens on the previous shot's last frame." : ""} ${!sh.prompt ? "<b style='color:var(--warn)'>Needs a prompt.</b>" : ""}</div>
       <div class="acts"><button class="ed-btn" data-go="video-scene">Render whole scene</button><button class="ed-btn gold" data-go="video">Render this shot</button></div></div>`;
     if (key === "voice") { const sp = S.refs.filter((r) => ["character", "voice"].includes(r.kind) && sh.refs.includes(r.id)).concat(S.refs.filter((r) => ["character", "voice"].includes(r.kind) && !sh.refs.includes(r.id)));
       return `<div class="ed-genform"><label class="ed-field">Who<select id="g-ref">${sp.map((r) => `<option value="${r.id}">${esc(r.name)}</option>`).join("")}<option value="">Narrator / default voice</option></select></label>
@@ -1420,7 +1560,7 @@
         ${p.summary ? `<div class="sum">${esc(p.summary)}</div>` : ""}${live}
         ${p.changes.length ? `<ul>${p.changes.map((c) => `<li>${describeChange(c)}</li>`).join("")}</ul>` : ""}
         ${opts ? `<div class="opts">${opts}</div>` : ""}
-        <div class="acts three"><button class="ed-btn ghost" data-dismiss="${p.id}" title="Dismiss">✕</button><button class="ed-btn" data-review="${p.id}">Review</button><button class="ed-btn gold" data-applygen="${p.id}" title="Apply, then render the shots it touches">Apply & generate</button></div></div>`;
+        <div class="acts three"><button class="ed-btn ghost" data-dismiss="${p.id}" title="Dismiss">✕</button><button class="ed-btn" data-review="${p.id}">Review</button><button class="ed-btn" data-applygen="${p.id}" title="Apply, then render the shots it touches (uses the GPU)">Apply & make videos</button></div></div>`;
     }).join("") + "</div>";
   }
 
@@ -1615,7 +1755,7 @@
     const shapeOpts = [["9:16", "▯ 9:16", "Reels, Shorts, Stories"], ["16:9", "▭ 16:9", "YouTube, TV"], ["1:1", "□ 1:1", "feed posts"]];
     v.innerHTML = `<div class="fo">
       <div class="fo-main">
-        <div class="fo-head"><h2>Your footage</h2>${F.items.length ? `<button type="button" class="ed-btn sm gold fo-jump" id="fo-jump">${running ? "⏳ Cut in progress ↓" : cut.status === "done" ? "✓ Your cut ↓" : "✨ Make the cut ↓"}</button>` : ""}<span class="ed-note">${vids.length} video${vids.length === 1 ? "" : "s"}${total ? " · " + foSecs(total) : ""} · ${pics.length} photo${pics.length === 1 ? "" : "s"} · ${songs.length} song${songs.length === 1 ? "" : "s"}${busy ? ` · <b>${busy} being uploaded or watched</b>` : ""}</span></div>
+        <div class="fo-head"><h2>Your footage</h2>${F.items.length ? `<button type="button" class="ed-btn sm fo-jump" id="fo-jump">${running ? "⏳ Cut in progress ↓" : cut.status === "done" ? "✓ Your cut ↓" : "✨ Make the cut ↓"}</button>` : ""}<span class="ed-note">${vids.length} video${vids.length === 1 ? "" : "s"}${total ? " · " + foSecs(total) : ""} · ${pics.length} photo${pics.length === 1 ? "" : "s"} · ${songs.length} song${songs.length === 1 ? "" : "s"}${busy ? ` · <b>${busy} being uploaded or watched</b>` : ""}</span></div>
         <label class="fo-drop ${F.items.length ? "small" : ""}" id="fo-drop" tabindex="0">
           <input type="file" id="fo-file" multiple accept="video/*,image/*,audio/*,.mov,.mp4,.m4v,.heic,.heif,.mp3,.m4a,.wav" hidden>
           <span class="i">⤒</span><b>Add videos, photos or a song</b>
@@ -1656,7 +1796,7 @@
               <span class="ed-note">Restyle this cut in seconds — colour, effects, text. Same moments and music; preview each on your video first.</span></div></div>` : ""}
           <div class="fo-go">${running ? `<div class="fo-run"><div class="t">⏳ ${esc(cut.stage || "Working")}</div><div class="bar live"><i style="width:30%"></i></div><button class="ed-btn sm danger" id="fo-stop" type="button">■ Stop</button></div>`
             : `<button class="ed-btn gold" id="fo-make" type="button" ${vids.length + pics.length ? "" : "disabled"}>${cut.status === "done" ? "↻ Make a new cut" : "✨ Make the cut"}</button>
-               <div class="ed-note">${!(vids.length + pics.length) ? "Add your videos and photos first." : busy ? `It starts once your ${busy} file${busy === 1 ? " is" : "s are"} ready; you can press it now.` : S.shots.length && cut.status !== "done" ? "This replaces the shots in this production. Your footage stays." : cut.status === "done" ? "Replaces the current cut. Your changes to it are lost; your footage stays." : `Uses ${rec ? rec.items : 0} moments from your files.`}</div>`}
+               <div class="ed-note">${!(vids.length + pics.length) ? "Add your videos and photos first." : busy ? `The studio starts the cut by itself once your ${busy} file${busy === 1 ? " is" : "s are"} in; or press it now.` : S.shots.length && cut.status !== "done" ? "This replaces the shots in this production. Your footage stays." : cut.status === "done" ? "Replaces the current cut. Your changes to it are lost; your footage stays." : `Uses ${rec ? rec.items : 0} moments from your files.`}</div>`}
           </div>
           ${cut.status === "failed" ? `<div class="ed-note warn">The last cut stopped: ${esc(cut.error || "")}</div>` : ""}
           <button class="fo-ask" id="fo-ask" type="button">💬 Not sure what to choose? Ask the assistant to look at your footage and suggest.</button>
@@ -1670,7 +1810,7 @@
   // they tick comes in).
   async function foLibrary(mode) {
     let L;
-    try { L = await api(`/api/editor/${PID}/library`); } catch (e) { toast(e.message); return; }
+    try { L = await api(`/api/editor/${PID}/footage-library`); } catch (e) { toast(e.message); return; }
     const pick = new Set();
     const card = (id, thumb, title, sub, video) => `<label class="fo-libitem"><input type="${mode === "songs" ? "radio" : "checkbox"}" name="lib" value="${id}">${video ? `<video src="${esc(video)}#t=0.5" preload="metadata" muted playsinline></video>` : thumb ? `<img src="${esc(thumb)}" alt="" loading="lazy">` : `<span class="ph">${mode === "songs" ? "♫" : "🎬"}</span>`}<span class="t"><b>${esc(title)}</b><small>${esc(sub)}</small></span></label>`;
     let body;

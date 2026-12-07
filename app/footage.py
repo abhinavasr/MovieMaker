@@ -2971,7 +2971,7 @@ async def api_cut(pid: str, request: Request):
     return start_cut(project, user, await request.json())
 
 
-@router.get("/api/editor/{pid}/library")
+@router.get("/api/editor/{pid}/footage-library")   # was /library, shadowed by the cast list (editor.py)
 async def api_library(pid: str, request: Request):
     user, project = _prod(request, pid)
     return library(pid, user)

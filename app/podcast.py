@@ -249,7 +249,8 @@ def create(user: auth.User, body: dict, thread_id: str | None = None) -> str:
         f"🎙 Podcast in progress: {config['topic']}\n\nThe podcast agents are researching, "
         "fact-checking and writing this episode. The hosts, scenes, shots and every line appear "
         "here when the script is done.", config["aspect"], "podcast",
-        {"kind": config.get("kind") or "", "minutes": config["minutes"]})
+        {"kind": config.get("kind") or "", "minutes": config["minutes"]},
+        autopilot=True, base=cfg.PUBLIC_URL or "")
     db.run("UPDATE podcasts SET project_id=? WHERE id=?", (project_id, pid))
     kick()
     return pid

@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI):
         log.info("agent worker off (STUDIO_AGENT_WORKER=0)")
     log.info("story studio up; upstream %s", cfg.WIS_BASE_URL)
     yield
+    _crew.shutdown()                            # a restart is not the person's Stop (2026-12-07)
     render.stop()
     task.cancel()
     gpu_task.cancel()
@@ -237,12 +238,21 @@ async def short_project_link(project_id: str, request: Request):
                             else f"/projects/{project_id}", status_code=303)
 
 
+def _safe_turn(p) -> dict:
+    try:
+        return editor.whose_turn(p)
+    except Exception:                                          # noqa: BLE001
+        log.exception("whose_turn %s", p["id"])
+        return {"who": "none", "what": ""}
+
+
 @app.get("/edit", response_class=HTMLResponse)
 async def editor_list(request: Request):
     user = _user(request)
     prods = [{"id": p["id"], "title": p["title"], "status": p["status"],
               "updated": _iso(p["updated_at"]), "thumb": editor.first_picture(p["id"]),
               "shots": db.one("SELECT COUNT(*) AS n FROM shots WHERE project_id=?", (p["id"],))["n"],
+              "turn": _safe_turn(p),
               # 2026-12-05: nav quick wins -- one grid with filter chips (Films/Podcasts/Cuts)
               "kind": {"podcast": "podcast", "footage": "cut"}.get(
                   db.params_of(p).get("format") or "", "film")}

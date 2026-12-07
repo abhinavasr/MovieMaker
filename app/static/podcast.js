@@ -95,7 +95,7 @@
         ${run.error ? `<div class="error">${esc(run.error)}</div>` : ""}
         <div class="formbar">
           ${st === "done" && run.editor_path ? `<a class="btn primary" href="${esc(run.editor_path)}">Open in the editor →</a>
-            <span class="muted">Next: choose the hosts' looks there; their voices are designed and every line voiced, then draw the shots and render.</span>` : ""}
+            <span class="muted">Next, by itself: the hosts and the studio are drawn, every line is voiced and the shot pictures are made. Open the editor to watch; it says when it needs you (making the videos).</span>` : ""}
           ${st === "review_research" ? `<button class="btn primary" data-go>Looks good — find where they collide →</button>` : ""}
           ${st === "review_points" ? `<button class="btn primary" data-go>Write the script with these points →</button>` : ""}
           ${active || st.startsWith("review") ? `<button class="btn danger" data-cancel>Cancel</button>` : ""}

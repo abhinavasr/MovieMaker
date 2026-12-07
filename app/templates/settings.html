@@ -15,7 +15,7 @@
   </div>
   <p class="muted" id="st-msg" aria-live="polite"></p>
 </section>
-<section class="card">
+{% if user and user.is_admin %}<section class="card">
   <h2>Thinking model</h2>
   <p class="muted">The model that plans your productions, writes podcasts, reviews pictures and answers in the assistant.</p>
   <div class="st-themes" role="radiogroup" aria-label="Thinking model">
@@ -26,7 +26,7 @@
     {% endfor %}
   </div>
   <p class="muted" id="st-msg2" aria-live="polite"></p>
-</section>
+</section>{% endif %}
 {% endblock %}
 {% block scripts %}
 <script>

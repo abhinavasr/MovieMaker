@@ -216,7 +216,7 @@ out: set_footage_use. Do not draw pictures or render videos for footage shots.""
         "aspect": "9:16", "ask": "What's the story?",
         "placeholder": "The story, in a few lines or a few pages. You can also leave it empty and "
                        "develop it with the assistant.",
-        "picks": [], "more": ["title"], "brief": "",
+        "picks": [], "more": ["title", "language"], "brief": "",
     },
 }
 
@@ -237,8 +237,11 @@ def get(key: str | None) -> dict | None:
 def brief(key: str | None, answers: dict | None = None) -> str:
     """What the assistant is told about the production's format, with the person's choices."""
     f = get(key)
+    lang = str((answers or {}).get("language") or "").strip()
+    lang_line = (f"\nLANGUAGE (the person chose it): every spoken line, narration and on-screen word "
+                 f"is in {lang}." if lang else "")
     if not f or not f["brief"]:
-        return ""
+        return lang_line.strip()
     picked = []
     for p in f["picks"]:
         v = (answers or {}).get(p["key"])
@@ -247,7 +250,7 @@ def brief(key: str | None, answers: dict | None = None) -> str:
             label = next((o[1] for o in p["options"] if same(o[0], v)), str(v))
             picked.append(f"{p['label']}: {label}")
     return (f["brief"] + ("\nThe person chose: " + "; ".join(picked) + "." if picked else "")
-            + "\n" + UNIVERSAL)
+            + lang_line + "\n" + UNIVERSAL)
 
 
 def for_form() -> list[dict]:

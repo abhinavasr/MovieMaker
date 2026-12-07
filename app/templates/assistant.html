@@ -8,11 +8,11 @@
     <button class="ws-btn primary" id="new-chat" type="button">＋ New conversation</button>
     <input class="ws-search" id="search" type="search" placeholder="Search conversations" aria-label="Search conversations">
     <div class="ws-threads" id="threads"></div>
-    <div class="ws-railfoot">
+    {% if user and user.is_admin %}<div class="ws-railfoot">
       <b>Planner</b> {{ planner }} · GPU<br>
       <b>Executors</b> {{ executor }} · CPU<br>
       New GPU work waits while the planner thinks. Running work is checked every 30 s, with a planner review when something finishes and at least every {{ review_min }} min.
-    </div>
+    </div>{% endif %}
   </aside>
 
   <!-- conversation -->

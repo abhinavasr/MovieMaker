@@ -74,7 +74,7 @@
 {% if user %}<div class="retention-note" id="retnote" role="note"><span>⏳ {{ keep_a_copy() }}</span><button type="button" aria-label="Dismiss" onclick="try{localStorage.setItem('retnote-hidden','1')}catch(e){};this.parentNode.remove();dispatchEvent(new Event('resize'))">✕</button></div>
 <script>try{if(localStorage.getItem('retnote-hidden')){var n=document.getElementById('retnote');n&&n.remove();}}catch(e){}</script>{% endif %}
 <main>{% block body %}{% endblock %}</main>
-<footer>Generated on a local GPU · pictures and video via WIS, speech with Qwen3-TTS, music with ACE-Step 1.5</footer>
+<footer>Made on our own GPU: your stories and files never leave this studio.</footer>
 {% if user and batiyao_on() %}<script>window.BATIYAO_ON=true</script><script src="/static/batiyao-share.js?v={{ asset_v }}" defer></script>{% endif %}
 {% if user %}<script src="/static/feedback.js?v={{ asset_v }}" defer></script>{% endif %}
 {% block scripts %}{% endblock %}
