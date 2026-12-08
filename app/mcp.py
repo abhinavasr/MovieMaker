@@ -2301,6 +2301,7 @@ TOOLS = [
            "hosts": {"type": "array", "maxItems": 2, "items": {"type": "object", "properties": {
                "name": {"type": "string"}, "lens": {"type": "string", "description": "Their side or worldview."},
                "look": {"type": "string", "description": "Appearance: gender, age, hair, clothes."},
+               "outfit": {"type": "string", "description": "Clothes for THIS podcast only (e.g. 'a fitted charcoal t-shirt'). A Library character is redrawn in it for this production; the Library copy is unchanged. Clothes asked for in the topic are found too."},
                "voice": {"type": "string", "description": "Voice description: gender, age, accent, manner."}}}},
            "aspect": {"type": "string", "enum": ["16:9", "9:16", "1:1"]},
            "language": {"type": "string", "description": "Language of the script, default English."},

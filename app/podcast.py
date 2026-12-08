@@ -32,6 +32,7 @@ import json
 import logging
 import math
 import re
+from pathlib import Path
 from urllib.parse import urlparse
 import time
 from contextlib import suppress
@@ -198,6 +199,7 @@ def _clean_config(body: dict) -> dict:
             "lens": " ".join(str(h.get("lens") or h.get("view") or lenses[i]).split())[:300],
             "look": " ".join(str(h.get("look") or d["look"]).split())[:600],
             "voice": " ".join(str(h.get("voice") or d["voice"]).split())[:600],
+            "outfit": " ".join(str(h.get("outfit") or "").split())[:300],
         })
     if hosts[0]["name"].lower() == hosts[1]["name"].lower():
         raise HTTPException(400, "the two hosts need different names")
@@ -1426,6 +1428,91 @@ def _story(config: dict, state: dict, title: str) -> str:
     return "\n".join(out)
 
 
+# --------------------------------------------------------------------------- wardrobe
+
+WARDROBE_RULES = """You read a person's request for a podcast and the hosts' character descriptions.
+Did the person ask for particular CLOTHES for a host (new clothes, an outfit, a style, a colour)?
+For each host: "outfit" = ONE concrete outfit that fulfils the request, described so a painter
+draws the same clothes every time (garment, cut, colour, fabric; e.g. "a fitted charcoal
+crew-neck cotton t-shirt"), or "" when the person asked nothing about that host's clothes.
+Match the DEGREE asked for, no further: "a little revealing" is a modest step (e.g. a
+sleeveless top or an open collar), not a plunging or skimpy outfit; tasteful and right for a
+studio podcast on camera.
+"description" = the host's description with the old clothes replaced by that outfit and every
+other word kept (face, hair, age, build stay exactly as written); "" when outfit is "".
+Answer JSON only."""
+
+
+async def _wardrobe(request: str, hosts: list[dict]) -> dict:
+    """{host name: {"outfit", "description"}} for hosts whose clothes the person asked to change.
+    2026-12-08: "give them new clothes ... tshirt for Abhay" reached only the picture crew's
+    rules; the hosts' Library pictures (sari, three-piece suit) were used as they were, so the
+    shots mixed both outfits."""
+    if not re.search(r"cloth|outfit|wear|dress|shirt|sari|saree|suit|jacket|top\b|kurta|style|look",
+                     request, re.I) and not any(h.get("outfit") for h in hosts):
+        return {}
+    from app import agent
+    ask = (f"REQUEST: {request[:1500]}\n\nHOSTS:\n" +
+           "\n".join(f"- {h['name']}: {h['description'][:700]}" +
+                     (f" (outfit already given: {h['outfit']})" if h.get("outfit") else "") for h in hosts))
+    try:
+        res = await agent._ollama("/api/chat", {
+            "model": cfg.EXECUTOR_MODEL, "stream": False, "think": False, "keep_alive": "2m",
+            "format": {"type": "object", "properties": {"hosts": {"type": "array", "items": {
+                "type": "object", "properties": {"name": {"type": "string"}, "outfit": {"type": "string"},
+                                                 "description": {"type": "string"}},
+                "required": ["name", "outfit", "description"]}}}, "required": ["hosts"]},
+            "messages": [{"role": "system", "content": WARDROBE_RULES}, {"role": "user", "content": ask}],
+            "options": {"num_gpu": 0, "num_thread": cfg.EXECUTOR_THREADS, "num_ctx": 8192,
+                        "temperature": 0.1}}, timeout=600)
+        out = (agent._parse_json((res.get("message") or {}).get("content", "")) or {}).get("hosts") or []
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("wardrobe: %s", exc)
+        out = []
+    given = {h["name"]: h.get("outfit") for h in hosts}
+    res = {}
+    for h in out:
+        name = str(h.get("name") or "")
+        if name not in given:
+            continue
+        outfit = " ".join(str(given[name] or h.get("outfit") or "").split())[:300]
+        desc = " ".join(str(h.get("description") or "").split())[:900]
+        if outfit:
+            res[name] = {"outfit": outfit, "description": desc}
+    return res
+
+
+async def _dress(pid: str, project, user, rid: str, name: str, outfit: str, desc: str) -> bool:
+    """Redraw this production's copy of a host in the outfit: same person, only the clothes
+    change (the Library character is left as it was). Its views are drawn again from it."""
+    from app import editor, images
+    r = db.one("SELECT image_id, description FROM prod_refs WHERE id=?", (rid,))
+    new_desc = (desc or f"{r['description']}").rstrip(". ") + \
+        f". In this production {name} ALWAYS wears: {outfit}."
+    if not r["image_id"]:
+        db.run("UPDATE prod_refs SET description=? WHERE id=?", (new_desc[:1500], rid))
+        return True                                            # drawn later from the description
+    src = db.one("SELECT path FROM images WHERE id=?", (r["image_id"],))
+    try:
+        ids = await editor.edit_picture(
+            user, Path(src["path"]) if src and src["path"] else None,
+            f"The same person: keep exactly the same face, hair, skin tone, body, pose, framing, "
+            f"lighting and background. Change ONLY the clothes: {name} now wears {outfit}. "
+            "Show the whole outfit clearly.", 1)
+        row = await images.wait(ids[0], 1800)
+    except Exception as exc:                                   # noqa: BLE001
+        _log(pid, f"{name}: could not redraw in the new clothes ({exc}); kept the old look")
+        return False
+    if row["status"] != "succeeded":
+        _log(pid, f"{name}: the new-clothes picture did not finish ({row['status']}); kept the old look")
+        return False
+    db.run("UPDATE prod_refs SET image_id=?, description=? WHERE id=?", (ids[0], new_desc[:1500], rid))
+    db.run("UPDATE prod_refs SET angles='{}' WHERE id=?", (rid,))   # the old views wear the old clothes
+    editor._want_angles(pid, rid)
+    _log(pid, f"{name}: redrawn for this podcast wearing {outfit} (your Library character is unchanged)")
+    return True
+
+
 async def _build(pid: str, row, config: dict, state: dict) -> str:
     """The production: hosts (characters, looks drawn for the person to choose, voices
     designed from their description), the studio, a scene per segment, InfiniteTalk shots
@@ -1471,7 +1558,24 @@ async def _build(pid: str, row, config: dict, state: dict) -> str:
                                       editor.add_ref(project, "location", "The studio", STUDIO, user=user))
     everyone = [refs["A"], refs["B"], studio]
     names = {"A": a["name"], "B": b["name"]}
-    looks = {"A": a["look"], "B": b["look"]}
+    # Clothes the person asked for: every picture comes from ONE dressed reference per host.
+    if not state.get("wardrobe_done"):
+        hosts = [{"name": h["name"], "outfit": h.get("outfit") or "",
+                  "description": db.one("SELECT description FROM prod_refs WHERE id=?", (refs[k],))["description"] or h["look"]}
+                 for k, h in (("A", a), ("B", b))]
+        dress = await _wardrobe(config.get("topic") or "", hosts)
+        for k, h in (("A", a), ("B", b)):
+            w = dress.get(h["name"])
+            if w:
+                await _dress(pid, project, user, refs[k], h["name"], w["outfit"], w["description"])
+        state["wardrobe_done"] = True
+        _save_state(pid, state)
+        project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
+    # The close-ups describe the host as their reference does (2026-12-08: they used the
+    # persona's default "woman in her late thirties ... navy blazer" for the person's own
+    # Mahira, so every close-up guessed different clothes).
+    looks = {k: " ".join((db.one("SELECT description FROM prod_refs WHERE id=?", (refs[k],))["description"]
+                          or h["look"]).split())[:700] for k, h in (("A", a), ("B", b))}
     scenes = editor.scenes_of(project_id)
     for n, seg in enumerate(state["script"]):
         summary = (seg.get("point") or {}).get("debateQuestion") or \
