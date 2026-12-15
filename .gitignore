@@ -22,3 +22,9 @@ __pycache__/
 venv/
 node_modules/
 higgs-models/
+
+# Hand-made backups taken before live edits (file.pre-<change>-<date>).
+*.pre-*
+# ACE Music Flash: upstream source and release binary, fetched pinned at build time (see music-flash/README.md).
+music-flash/build/flash/
+music-flash/build/bin/

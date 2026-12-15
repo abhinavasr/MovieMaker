@@ -84,6 +84,14 @@ def is_unlimited(user_id: str) -> bool:
     return bool(row and (row["unlimited"] or row["role"] == "admin"))
 
 
+def mcp_allowed(user_id: str) -> bool:
+    """MCP is off for every account unless the admin turned it on (2026-12-14, the owner:
+    "by default all partners can only use A2A not MCP. Only admin can enable MCP (which is
+    free)"). The admin itself always may."""
+    row = db.one("SELECT mcp_enabled, role FROM users WHERE id=?", (user_id,))
+    return bool(row and (row["mcp_enabled"] or row["role"] == "admin"))
+
+
 def create_user(username: str, password: str, *, expires_at: float | None,
                 note: str = "") -> str:
     user_id = db.new_id("usr")

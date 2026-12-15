@@ -1,0 +1,56 @@
+<!doctype html>
+<!-- Show title card. data: {kicker, title, question, accent?}  Entrance: title per word blur, question grey->ink. -->
+<html lang="en"><head><meta charset="UTF-8" />
+<meta name="viewport" content="width={{W}}, height={{H}}" />
+<script src="assets/gsap.min.js"></script>
+<style>
+ :root{--u:calc({{H}}px / 100);--bg1:#16110d;--bg2:#2e2118;--ink:#f6efe4;--mute:#9c8d78;--gold:#f0b54a}
+ *{margin:0;padding:0;box-sizing:border-box}
+ html,body{width:{{W}}px;height:{{H}}px;overflow:hidden;background:var(--bg1);color:var(--ink);
+   font-family:"Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif}
+ #root{position:relative;width:{{W}}px;height:{{H}}px;overflow:hidden}
+ #scene{position:absolute;inset:0}
+ #glow{position:absolute;width:140%;height:140%;left:-20%;top:-20%;
+   background:radial-gradient(circle at 50% 50%,rgba(240,181,74,.20),rgba(240,181,74,0) 45%),
+              radial-gradient(ellipse at 50% 50%,var(--bg2),var(--bg1) 70%)}
+ #box{position:absolute;left:10%;right:10%;top:0;bottom:0;display:flex;flex-direction:column;justify-content:center}
+ #kicker{font-size:calc(var(--u)*3.4);letter-spacing:.22em;text-transform:uppercase;color:var(--gold);font-weight:700}
+ #title{font-family:"Outfit","Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif;font-weight:700;
+   font-size:calc(var(--u)*8.5);line-height:1.08;margin-top:calc(var(--u)*2.2);letter-spacing:-.01em}
+ #title .w{display:inline-block;white-space:pre}
+ #title .acc{color:var(--gold)}
+ #rule{height:calc(var(--u)*.5);width:calc(var(--u)*14);background:var(--gold);margin-top:calc(var(--u)*3.4);transform-origin:left center}
+ #question{font-size:calc(var(--u)*4.4);line-height:1.35;margin-top:calc(var(--u)*3);max-width:92%}
+ #question .w{display:inline-block;white-space:pre}
+</style></head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{{DUR}}" data-width="{{W}}" data-height="{{H}}" data-fps="{{FPS}}">
+  <div id="scene" class="clip" data-start="0" data-duration="{{DUR}}" data-track-index="0">
+    <div id="glow"></div>
+    <div id="box"><div id="kicker"></div><h1 id="title"></h1><div id="rule"></div><div id="question"></div></div>
+  </div>
+</div>
+<script>
+/*DATA*/
+const D = window.__DATA || {}, DUR = {{DUR}};
+const words = (el, text, acc) => { const ws = String(text || "").split(/(\s+)/).filter((s) => s.length);
+  el.innerHTML = ws.map((w) => /^\s+$/.test(w) ? w : `<span class="w${acc && w.replace(/[^\p{L}\p{N}]/gu, "").toLowerCase() === acc ? " acc" : ""}">${w.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</span>`).join("");
+  return el.querySelectorAll(".w"); };
+document.getElementById("kicker").textContent = D.kicker || "";
+const tw = words(document.getElementById("title"), D.title, String(D.accent || "").toLowerCase().replace(/[^\p{L}\p{N}]/gu, ""));
+const qw = words(document.getElementById("question"), D.question);
+const tl = gsap.timeline({ paused: true });
+// The background drifts slowly the whole time (continuous motion that works); the text lands and stays still.
+tl.fromTo("#glow", { rotation: -4, x: "-3%" }, { rotation: 6, x: "3%", duration: DUR, ease: "none" }, 0);
+tl.from("#kicker", { opacity: 0, filter: "blur(6px)", duration: 0.35, ease: "expo.out" }, 0.15);
+tl.from(tw, { opacity: 0, filter: "blur(6px)", duration: 0.13, stagger: 0.067, ease: "power4.out" }, 0.35);
+const tEnd = 0.35 + tw.length * 0.067 + 0.13;
+tl.from("#rule", { scaleX: 0, duration: 0.6, ease: "expo.out" }, tEnd - 0.1);
+tl.set("#question", { opacity: 0 }, 0).set("#question", { opacity: 1 }, tEnd + 0.1);
+// A long question builds faster (all of it within ~1.2 s) so the read time goes to reading.
+tl.fromTo(qw, { color: "#5b5044" }, { color: "#f6efe4", duration: 0.25, stagger: Math.min(0.08, 1.2 / Math.max(1, qw.length)), ease: "power2.out" }, tEnd + 0.1);
+// Exit: one clean blur-out of the whole card, 0.25 s, ending just before the clip ends.
+tl.to("#box", { opacity: 0, filter: "blur(8px)", duration: 0.25, ease: "power3.in" }, Math.max(tEnd + 1, DUR - 0.3));
+tl.to({}, { duration: Math.max(0, DUR - tl.duration()) });
+window.__timelines["main"] = tl; tl.seek(0);
+</script></body></html>

@@ -50,6 +50,10 @@ working and any open session is dropped on its next request.</p>
           <form method="post" action="/admin/users/{{ u.id }}/{{ 'limited' if u.unlimited else 'unlimited' }}">
             <button class="btn tiny">{{ 'Restore limits' if u.unlimited else 'Make unlimited' }}</button>
           </form>
+          {% if u.mcp %}<span class="pill active">MCP on</span>{% endif %}
+          <form method="post" action="/admin/users/{{ u.id }}/{{ 'mcp_off' if u.mcp else 'mcp_on' }}">
+            <button class="btn tiny" title="MCP is free; off by default (partners use the paid A2A agent)">{{ 'Turn MCP off' if u.mcp else 'Enable MCP' }}</button>
+          </form>
         </td>
         <td>{{ u.projects }}</td>
         <td class="muted">{{ u.note }}</td>

@@ -565,6 +565,9 @@ def _migrate(conn) -> None:
     """
     wanted = {
               "users": {"unlimited": "INTEGER NOT NULL DEFAULT 0",
+                        # 2026-12-14, the owner: partners use the paid A2A agent by default;
+                        # only the admin turns MCP (free) on, per account.
+                        "mcp_enabled": "INTEGER NOT NULL DEFAULT 0",
                         # dark (default) / light / system -- the person's Settings (2026-11-27)
                         "theme": "TEXT NOT NULL DEFAULT 'dark'",
                         # the thinking model the person chose (2026-11-28): 27b (default) / flash

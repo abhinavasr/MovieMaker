@@ -7,7 +7,7 @@ Story Studio is a single-GPU media studio. Everything below is **live**, unless 
 | Capability | What it makes | Engine | Ways in |
 |---|---|---|---|
 | **Video projects** | A film from pictures + a story: a *storyboard* of animated scenes, or a *single* ~15 s clip with generated sound | MiniMax H3 (`minimax-h3-i2v`, `minimax-h3-ref2v`) via WIS | MCP · web pages |
-| **Pictures** | Text-to-image and image-to-image (edit / combine up to 4 pictures) | FLUX.2 klein 9B via WIS | MCP |
+| **Pictures** | Text-to-image and image-to-image (edit / combine up to 4 pictures) | MiniMax H3-Image via WIS (since 2026-12-05) | MCP |
 | **Speech** | Text read aloud by 9 preset speakers, or a quick clone of a short voice clip; Burmese by 4 Burmese speakers or a clone; Hindi by 4 native Hindi speakers, the 9 presets (accented) or a clone | Qwen3-TTS (+ Whisper on the CPU for transcripts); VoxCPM2 for Burmese and native Hindi | MCP · web pages |
 | **Songs** | Full songs with vocals, plus cover / repaint / extract / add-a-layer / extend / accompany on an existing track | ACE-Step 1.5 XL | MCP · web pages |
 | **Personal voices** | A person's own trained voice (layers 1–2) and singing style (layer 3), used to re-sing songs, sing new ones and speak | RVC v2 + ACE-Step LoKr | MCP · **REST `/v1`** · web pages |
@@ -266,7 +266,7 @@ their Settings choice) and cut on the CPU.
 
 - **`generate_image(prompt)`** draws from the prompt alone. Pass `orientation` (square 1024², portrait
   864×1536, landscape 1536×864) or an explicit `width`/`height`.
-- **`model`** (added 2026-11-22): `flux-2-klein-9b` (default), `qwen-image-2.1-turbo` (~10 s) or
+- **`model`** (added 2026-11-22): `minimax-h3-image` (default since 2026-12-05; was `flux-2-klein-9b`), `nemotron-image`, `qwen-image-2.1-turbo` (~10 s) or
   `qwen-image-2.1` (base, 25 steps, ~15-46 s). Qwen-Image-2.1 is one 7B model that draws and edits and is
   notably good at lettering. Its weights are under the Qwen research licence; check it before any
   commercial use.
@@ -545,12 +545,12 @@ Stop a queued or running render and free the GPU. The previous video, if any, is
 
 #### `generate_image` — Generate a picture
 
-Make a still picture on the studio's GPU. With only a prompt it is text-to-image. With source pictures it is image-to-image: the prompt says what to change, or how to combine them ("the person in picture 1 standing in the room from picture 2"). Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project `pictures` and `urls` — numbered in THAT order, which is what "picture 1" in the prompt refers to. An edit with no size given comes back at the first source's size. `model` -- CHOOSE it for the action (measured 2026-11-28): flux-2-klein-9b (the default) for pictures from text and scenery; qwen-image-2.1 to change one thing in a real photo of a person (hair, clothes, background) while keeping their face exactly -- klein changes the face; qwen-image-edit-2511 to put people from several pictures into one new scene; qwen-image-2.1 / -turbo for lettering and text in pictures. Usually returns the finished picture within the call; if `status` is not `succeeded`, call get_image. Counts against the account's hourly image limit.
+Make a still picture on the studio's GPU. With only a prompt it is text-to-image. With source pictures it is image-to-image: the prompt says what to change, or how to combine them ("the person in picture 1 standing in the room from picture 2"). Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project `pictures` and `urls` — numbered in THAT order, which is what "picture 1" in the prompt refers to. An edit with no size given comes back at the first source's size. `model`: leave it out -- minimax-h3-image (the default) does text-to-image, edits and pictures from references (<Picture 1>...), keeping a person's identity. nemotron-image composes crowded, many-subject scenes but takes no source pictures. Use a qwen-image model ONLY when the person explicitly asks for Qwen. Usually returns the finished picture within the call; if `status` is not `succeeded`, call get_image. Counts against the account's hourly image limit.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `prompt` | string | **yes** | What to draw, or for image-to-image, what to change. |
-| `model` | string — one of: `flux-2-klein-9b`, `qwen-image-2.1-turbo`, `qwen-image-2.1`, `qwen-image-edit-2511` |  | flux-2-klein-9b: FLUX.2 klein — the default; fast, strong photographic look; best for pictures from text and scenery. Editing a real person's photo with it changes their face (2026-11-28: four hairstyles, four different men); qwen-image-2.1-turbo: Qwen-Image-2.1 turbo — ~10 s; strong lettering and editing; no negative prompt; qwen-image-2.1: Qwen-Image-2.1 base — slower (25 steps), the most careful Qwen result; the best for changing one thing in a real photo of a person (hair, clothes, background) while keeping their face exactly (2026-11-28); qwen-image-edit-2511: Qwen-Image-Edit 2511 — for putting people from several pictures into ONE new scene (the studio's shots use it with cast cards); up to 3 source pictures. On a single real photo it smooths the face; use qwen-image-2.1 for that |
+| `model` | string — one of: `minimax-h3-image`, `nemotron-image`, `qwen-image-2.1-turbo`, `qwen-image-2.1`, `qwen-image-edit-2511` |  | minimax-h3-image: the default for everything (text-to-image, edits, up to 16 references, keeps identity; ~15 s up to 2048²); nemotron-image: busy scenes, text only, ~30 s; qwen-*: ONLY when the person explicitly asks for Qwen |
 | `orientation` | string — one of: `square`, `portrait`, `landscape` |  | square 1024x1024, portrait 864x1536, landscape 1536x864. For a storyboard scene, match the project's orientation. |
 | `width` | integer (≥ 256, ≤ 2048) |  | Exact size instead of orientation; give height too. |
 | `height` | integer (≥ 256, ≤ 2048) |  |  |

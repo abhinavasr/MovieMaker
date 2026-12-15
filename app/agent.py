@@ -64,7 +64,10 @@ TERMINAL = {"succeeded", "failed", "cancelled", "canceled", "error", "done"}
 # Tools that put work on the GPU (or wait on WIS, which queues behind the
 # planner's lease): the planner's GPU turn must end before they run, or they
 # would wait for a lease that waits for them.
-HEAVY = {"generate_image", "generate_speech", "generate_music", "render_video", "plan_scenes",
+# make_video added 2026-12-14: it draws a first frame and renders, but was missing, so the planner
+# kept the card through it and A2A priced a video as its picture alone.
+HEAVY = {"generate_image", "generate_speech", "generate_music", "render_video", "make_video",
+         "plan_scenes",
          "resing_song", "sing_song", "speak_as_voice", "train_voice", "retry_job",
          *editor.EDITOR_HEAVY}
 # Raw-data arguments only a chat client with the file in hand can send.
@@ -563,7 +566,12 @@ async def _drop_27b_from_card() -> None:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             ps = (await client.get(f"{cfg.OLLAMA_URL}/api/ps")).json()
-        if any(cfg.PLANNER_MODEL in (m.get("name"), m.get("model")) for m in ps.get("models") or []):
+        # Ollama reports "qwen4-35b-128k:latest" for a model asked for as "qwen4-35b-128k"
+        # (2026-12-12: the exact match never hit, so the model was never unloaded).
+        want = cfg.PLANNER_MODEL.split(":latest")[0]
+        if any(want in (str(m.get("name") or "").split(":latest")[0],
+                        str(m.get("model") or "").split(":latest")[0])
+               for m in ps.get("models") or []):
             async with httpx.AsyncClient(timeout=60) as client:
                 await client.post(f"{cfg.OLLAMA_URL}/api/generate",
                                   json={"model": cfg.PLANNER_MODEL, "keep_alive": 0})
@@ -1414,7 +1422,9 @@ async def _plan(thread, trigger: str, turn: GpuTurn) -> dict:
     _seen[thread["id"]] = _last_user_seq(thread["id"])
     first = _next_step_number(thread["id"])
     pid = thread["project_id"] if "project_id" in thread.keys() else None
-    system = {"role": "system", "content": _system_prompt(thread["user_id"], first, bool(pid), pid)}
+    from app import a2a
+    system = {"role": "system", "content": _system_prompt(thread["user_id"], first, bool(pid), pid)
+              + a2a.planner_rules(thread["id"])}
     history, eyes = _history(thread["id"])
     pinned, pinned_pics = _pinned(thread)
     files = agentfiles.files_of(thread["id"])
@@ -1624,6 +1634,13 @@ async def _execute(thread, user, steps: list[dict], plan_seq: int = 0,
                   result={"error": f"there is no tool called {name}"})
             failed += 1
             continue
+        from app import a2a
+        why_not = a2a.blocked(tid, name)
+        if why_not:
+            _post(tid, "step", step.get("why", ""), n=n, tool=name, status="failed",
+                  plan=plan_seq, result={"error": why_not})
+            failed += 1
+            continue
         if name in HEAVY and turn is not None and turn.held:
             _activity(tid, "handing the GPU back for the work")
             await turn.release()
@@ -1763,11 +1780,19 @@ async def _turn(thread_id: str) -> None:
     turn = GpuTurn(thread_id, urgent=urgent)
     final_state = "done"
     try:
+        from app import a2a
         for rnd in range(MAX_ROUNDS):
             thread = _thread(thread_id)
-            if not turn.held:
-                await turn.acquire()
-            out = await _plan(thread, trigger, turn)
+            approved = a2a.take_approved(thread_id) if rnd == 0 else None
+            if approved:
+                # A2A: the person paid for exactly this plan; it runs as quoted (2026-12-14).
+                out = {"steps": approved, "reply": "", "state": "done"}
+            else:
+                if not turn.held:
+                    await turn.acquire()
+                out = await _plan(thread, trigger, turn)
+            if a2a.is_guest(user.id):
+                out["remember"] = []    # the guest account is shared by everyone before paying
             for text in out.get("remember") or []:
                 # Said while working on a story: it is about that story.
                 _add_lesson(user.id, text, thread["project_id"])
@@ -1780,6 +1805,9 @@ async def _turn(thread_id: str) -> None:
                                                                      int(out["review_in_s"]))))
             if not steps:
                 break
+            if a2a.gate(thread_id, steps, out.get("reply") or ""):
+                final_state = "done"
+                break                    # A2A: the GPU steps wait for payment
             plan_seq = _post(thread_id, "plan", "", steps=[
                 {"tool": s.get("tool"), "why": s.get("why", "")} for s in steps])
             failed, produced = await _execute(thread, user, steps, plan_seq, turn)

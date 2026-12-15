@@ -69,6 +69,33 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
+  graphics:
+    # Motion graphics: HyperFrames templates (title/segment/end cards, lower thirds) rendered by
+    # headless Chrome on the CPU. Pinned, telemetry off, no GPU. See graphics/RULES.md (2026-12-08).
+    build: ./graphics
+    image: studio-graphics:latest
+    container_name: story-studio-graphics
+    restart: unless-stopped
+    environment:
+      HYPERFRAMES_NO_TELEMETRY: "1"
+      DO_NOT_TRACK: "1"
+      GRAPHICS_JOBS: "2"
+    networks:
+      - default
+    shm_size: "1gb"
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 8
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8100/healthz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
   tts-my:
     build: ./tts-my
     image: studio-tts-my:latest
@@ -259,6 +286,52 @@ services:
       timeout: 10s
       retries: 3
       start_period: 600s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
+  # ACE Music V1 Flash (2026-12-13), the OPTIONAL music model (model "flash"); ACE-Step above
+  # stays the default. Flash keeps its LM (vLLM BF16), DiT and decoder on the card while it
+  # runs (16.5 GB measured), so music-flash/shim.py starts the engine only for a Flash song
+  # and app/music.py stops it straight after (or after the last of back-to-back Flash songs).
+  # Idle, only the stdlib shim runs (no GPU memory). Start: ~41 s with the compile caches in
+  # flash-home warm. It cannot sing Hindi (measured CER 0.91 vs ACE-Step 0.43), so the studio
+  # sends Hindi and the languages Flash lacks to ACE-Step; see ~/acemusic-eval.
+  music-flash:
+    image: studio-music-flash:0.1.2
+    container_name: story-studio-music-flash
+    restart: unless-stopped
+    user: "${STUDIO_UID:-1000}:${STUDIO_GID:-1000}"
+    entrypoint: ["/app/.venv/bin/python", "/studio/shim.py"]
+    environment:
+      HOME: /data
+      XDG_CONFIG_HOME: /data/.config
+      ACEMUSIC_PYTHON: /app/.venv/bin/python
+      FLASH_SHIM_PORT: "8002"
+      FLASH_IDLE_STOP_S: ${STUDIO_FLASH_IDLE_STOP_S:-180}
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./music-models/flash:/models:ro
+      - ./music-models/flash-home:/data
+      - ./music-flash/shim.py:/studio/shim.py:ro
+    networks:
+      - default
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    shm_size: "8gb"
+    mem_limit: 24g
+    memswap_limit: 24g
+    healthcheck:
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=8).status==200 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
     logging:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}

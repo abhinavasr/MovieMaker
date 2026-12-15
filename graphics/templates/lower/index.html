@@ -1,0 +1,48 @@
+<!doctype html>
+<!-- Lower third OVER a talking shot (render with alpha). data: {name, role, side?: "left"|"right"}
+     Entrance: card fades in 0.4 s, name per letter, role line after. Transparent page. -->
+<html lang="en"><head><meta charset="UTF-8" />
+<meta name="viewport" content="width={{W}}, height={{H}}" />
+<script src="assets/gsap.min.js"></script>
+<style>
+ :root{--u:calc({{H}}px / 100);--ink:#f6efe4;--mute:#d7c9b3;--gold:#f0b54a}
+ *{margin:0;padding:0;box-sizing:border-box}
+ html,body{width:{{W}}px;height:{{H}}px;overflow:hidden;background:transparent;color:var(--ink);
+   font-family:"Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif}
+ #root{position:relative;width:{{W}}px;height:{{H}}px;overflow:hidden;background:transparent}
+ #scene{position:absolute;inset:0;background:transparent}
+ /* Inside the 80% title-safe box, in the bottom 30% of the frame. */
+ #card{position:absolute;left:10%;bottom:11%;max-width:70%;display:flex;
+   background:rgba(15,16,22,.80);border-radius:calc(var(--u)*.8);overflow:hidden;
+   box-shadow:0 calc(var(--u)*.6) calc(var(--u)*3) rgba(0,0,0,.35)}
+ #card.right{left:auto;right:10%}
+ #bar{width:calc(var(--u)*.9);background:var(--gold);transform-origin:center bottom}
+ #txt{padding:calc(var(--u)*1.7) calc(var(--u)*3) calc(var(--u)*1.9) calc(var(--u)*2.4)}
+ #name{font-family:"Outfit","Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif;font-weight:700;
+   font-size:calc(var(--u)*5.6);line-height:1.1;white-space:nowrap}
+ #name .l{display:inline-block;white-space:pre}
+ #role{font-size:calc(var(--u)*3.8);line-height:1.3;color:var(--mute);margin-top:calc(var(--u)*.7)}
+</style></head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{{DUR}}" data-width="{{W}}" data-height="{{H}}" data-fps="{{FPS}}">
+  <div id="scene" class="clip" data-start="0" data-duration="{{DUR}}" data-track-index="0">
+    <div id="card"><div id="bar"></div><div id="txt"><div id="name"></div><div id="role"></div></div></div>
+  </div>
+</div>
+<script>
+/*DATA*/
+const D = window.__DATA || {}, DUR = {{DUR}};
+if (D.side === "right") document.getElementById("card").classList.add("right");
+const name = document.getElementById("name");
+name.innerHTML = [...String(D.name || "")].map((c) => `<span class="l">${c.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</span>`).join("");
+document.getElementById("role").textContent = D.role || "";
+const letters = name.querySelectorAll(".l");
+const tl = gsap.timeline({ paused: true });
+tl.from("#card", { opacity: 0, y: {{H}} / 100 * 1.5, duration: 0.4, ease: "power2.out" }, 0.05);
+tl.from("#bar", { scaleY: 0, duration: 0.5, ease: "expo.out" }, 0.1);
+tl.fromTo(letters, { opacity: 0.3, filter: "blur(3px)" }, { opacity: 1, filter: "blur(0px)", duration: 0.2, stagger: 0.05, ease: "power2.out" }, 0.2);
+tl.from("#role", { opacity: 0, duration: 0.35, ease: "power2.out" }, 0.2 + letters.length * 0.05 * 0.6);
+tl.to("#card", { opacity: 0, duration: 0.35, ease: "power2.in" }, Math.max(1.5, DUR - 0.4));
+tl.to({}, { duration: Math.max(0, DUR - tl.duration()) });
+window.__timelines["main"] = tl; tl.seek(0);
+</script></body></html>

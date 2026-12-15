@@ -1,0 +1,43 @@
+<!doctype html>
+<!-- Segment title card. data: {kicker, title}  Entrance: gold bar grows, title whole-line blur. -->
+<html lang="en"><head><meta charset="UTF-8" />
+<meta name="viewport" content="width={{W}}, height={{H}}" />
+<script src="assets/gsap.min.js"></script>
+<style>
+ :root{--u:calc({{H}}px / 100);--bg1:#16110d;--bg2:#2a1f17;--ink:#f6efe4;--gold:#f0b54a}
+ *{margin:0;padding:0;box-sizing:border-box}
+ html,body{width:{{W}}px;height:{{H}}px;overflow:hidden;background:var(--bg1);color:var(--ink);
+   font-family:"Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif}
+ #root{position:relative;width:{{W}}px;height:{{H}}px;overflow:hidden}
+ #scene{position:absolute;inset:0;background:linear-gradient(115deg,var(--bg2),var(--bg1) 65%)}
+ #wrap{position:absolute;left:12%;right:12%;top:0;bottom:0;display:flex;align-items:center;gap:calc(var(--u)*4)}
+ #bar{width:calc(var(--u)*.8);align-self:stretch;margin:calc(var(--u)*32) 0;background:var(--gold);transform-origin:center top}
+ #kicker{font-size:calc(var(--u)*3.6);letter-spacing:.24em;text-transform:uppercase;color:var(--gold);font-weight:700}
+ #title{font-family:"Outfit","Inter","Noto Sans Myanmar","Noto Sans Devanagari",sans-serif;font-weight:700;
+   font-size:calc(var(--u)*7);line-height:1.12;margin-top:calc(var(--u)*1.6)}
+</style></head>
+<body>
+<div id="root" data-composition-id="main" data-start="0" data-duration="{{DUR}}" data-width="{{W}}" data-height="{{H}}" data-fps="{{FPS}}">
+  <div id="scene" class="clip" data-start="0" data-duration="{{DUR}}" data-track-index="0">
+    <div id="wrap"><div id="bar"></div><div id="txt"><div id="kicker"></div><div id="title"></div></div></div>
+  </div>
+</div>
+<script>
+/*DATA*/
+const D = window.__DATA || {}, DUR = {{DUR}};
+// A kicker that only repeats the title ("Closing" / "Closing") is left out.
+document.getElementById("kicker").textContent =
+  String(D.kicker || "").trim().toLowerCase() === String(D.title || "").trim().toLowerCase() ? "" : (D.kicker || "");
+document.getElementById("title").textContent = D.title || "";
+// Long titles step down in size so they stay within two to three lines.
+const n = String(D.title || "").length;
+if (n > 70) document.getElementById("title").style.fontSize = "calc(var(--u)*5)";
+else if (n > 45) document.getElementById("title").style.fontSize = "calc(var(--u)*6)";
+const tl = gsap.timeline({ paused: true });
+tl.from("#bar", { scaleY: 0, duration: 0.55, ease: "expo.out" }, 0.1);
+tl.from("#kicker", { opacity: 0, x: -12, duration: 0.4, ease: "expo.out" }, 0.25);
+tl.from("#title", { opacity: 0, filter: "blur(8px)", duration: 0.18, ease: "power4.out" }, 0.42);
+tl.to("#wrap", { opacity: 0, filter: "blur(8px)", duration: 0.22, ease: "power3.in" }, Math.max(1.4, DUR - 0.26));
+tl.to({}, { duration: Math.max(0, DUR - tl.duration()) });
+window.__timelines["main"] = tl; tl.seek(0);
+</script></body></html>

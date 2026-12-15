@@ -3585,6 +3585,31 @@ def _clean_opts(pid: str, o: dict) -> dict:
         w = _clean_wear(pid, o["wear"])
         if w:
             out["wear"] = w
+    # Motion graphics (app/graphics.py, 2026-12-08): a card's template + text, and overlays whose
+    # files must be this production's own rendered graphics (never an arbitrary path for ffmpeg).
+    if isinstance(o.get("card"), dict):
+        from app import graphics
+        c = o["card"]
+        if c.get("template") in graphics.CARDS and isinstance(c.get("data"), dict):
+            out["card"] = {"template": c["template"],
+                           "data": {str(k)[:20]: str(v)[:300] for k, v in list(c["data"].items())[:8]
+                                    if isinstance(v, (str, int, float))}}
+    ovs = []
+    root = (cfg.uploads_dir / pid / "graphics").resolve()
+    for v in (o.get("overlays") or [])[:3]:
+        if not isinstance(v, dict) or not v.get("path"):
+            continue
+        path = Path(str(v["path"])).resolve()
+        if path.parent != root:
+            continue
+        try:
+            ovs.append({"template": str(v.get("template") or "lower")[:20], "path": str(path),
+                        "at": max(0.0, min(60.0, float(v.get("at") or 0))),
+                        "seconds": max(1.0, min(30.0, float(v.get("seconds") or 5)))})
+        except (TypeError, ValueError):
+            continue
+    if ovs:
+        out["overlays"] = ovs
     return out
 
 
@@ -4370,6 +4395,19 @@ def export_path(pid: str) -> Path:
     return cfg.outputs_dir / pid / "film_mix.mp4"
 
 
+def fresh_mix(project) -> Path | None:
+    """The mixed film (timeline sound included) when it is newer than the last render, else None.
+    2026-12-12: an MCP restyle came back silent -- render_video joins the clips without sound and
+    the mix (each shot's own sound, the lines, the music) is made at export."""
+    mix, out = export_path(project["id"]), project["output_path"]
+    exp = db.params_of(project).get("_export") or {}
+    if exp.get("status") != "done" or not mix.exists():
+        return None
+    if out and Path(out).exists() and mix.stat().st_mtime < Path(out).stat().st_mtime:
+        return None
+    return mix
+
+
 def _mix_film(project) -> Path:
     """Join the shot clips and mix the timeline over them. CPU only."""
     pid = project["id"]
@@ -4405,6 +4443,7 @@ def _mix_film(project) -> Path:
     # 1) picture: every clip trimmed/padded to its shot length, scaled, joined.
     inputs, filters = [], []
     has_clip = []
+    overlays: list[tuple[int, list[dict]]] = []
     # Each shot's length in whole frames, rounded on the film's clock rather than shot by shot:
     # per-shot rounding drifted cuts ~0.1 s off the beat by 25 s into a footage montage
     # (2026-11-30). Integer-second shots are unchanged.
@@ -4424,10 +4463,15 @@ def _mix_film(project) -> Path:
         else:
             inputs += ["-f", "lavfi", "-t", str(s["seconds"]), "-i",
                        f"color=c=black:s={w * k}x{h * k}:r=24"]
+        # Motion-graphics overlays (lower thirds, app/graphics.py) go on top of this shot below.
+        ovs = [o for o in (_jl(s["opts"], {}).get("overlays") or [])
+               if o.get("path") and Path(o["path"]).exists()]
+        if ovs:
+            overlays.append((i, ovs))
         filters.append(f"[{i}:v]scale={w * k}:{h * k}:force_original_aspect_ratio=increase,"
                        f"crop={w * k}:{h * k},setsar=1,fps=24,"
                        f"tpad=stop_mode=clone:stop_duration=30,trim=end_frame={edges[i]},"
-                       f"setpts=PTS-STARTPTS[v{i}]")
+                       f"setpts=PTS-STARTPTS[{'b' if ovs else 'v'}{i}]")
     crop = ASPECTS[aspect_of(params)][1]
     tail = f",crop=iw:trunc(iw/{crop}/2)*2" if crop else ""
     filters.append("".join(f"[v{i}]" for i in range(len(shots))) +
@@ -4475,6 +4519,18 @@ def _mix_film(project) -> Path:
         lab = f"c{idx}"
         filters.append(f"[{idx}:a]" + ",".join(chain) + f"[{lab}]")
         labels[c["track"]].append(lab)
+
+    # The overlays' inputs come after every audio input (the audio above numbers from len(shots)).
+    for i, ovs in overlays:
+        cur = f"b{i}"
+        for j, o in enumerate(ovs):
+            inputs += ["-i", o["path"]]
+            at = max(0.0, float(o.get("at") or 0))
+            nxt = f"v{i}" if j == len(ovs) - 1 else f"o{i}_{j}"
+            filters.append(f"[{n}:v]scale={w * k}:{h * k},setpts=PTS-STARTPTS+{at:.3f}/TB[ov{i}_{j}]")
+            filters.append(f"[{cur}][ov{i}_{j}]overlay=0:0:eof_action=pass:format=auto[{nxt}]")
+            cur = nxt
+            n += 1
 
     buses = []
     for track in ("dialogue", "ambience", "music", "shot"):

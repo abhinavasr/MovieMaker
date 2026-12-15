@@ -253,8 +253,33 @@ def brief(key: str | None, answers: dict | None = None) -> str:
             + lang_line + "\n" + UNIVERSAL)
 
 
+# 2026-12-13, the owner: "add a music tile under Projects; give users the option to only
+# generate music". Not a production format (no editor, no planner brief): the Projects form sends
+# it straight to /api/music and opens the Music page, so it lives only in the form's card list.
+SONG_TILE = {
+    "key": "song", "icon": "🎶", "name": "Music", "tagline": "just a song, no video", "live": True,
+    "aspect": "16:9", "ask": "What should the song be about?",
+    "placeholder": "A happy Hindi song about our dog Bruno, with dholak and flute.",
+    "picks": [
+        {"key": "words", "label": "Words",
+         "options": [["describe", "✍️ Write the lyrics for me"], ["mine", "📝 My own lyrics"],
+                     ["instrumental", "🎼 Instrumental"]], "default": "describe"},
+        {"key": "length", "label": "Length",
+         "options": [[0, "Let it decide"], [30, "30 s"], [60, "1 min"], [120, "2 min"],
+                     [180, "3 min"]], "default": 0},
+        {"key": "model", "label": "Model",
+         "options": [["ace-step", "ACE-Step (default)"],
+                     ["flash", "⚡ Flash: faster, English & instrumental"]],
+         "default": "ace-step"},
+    ],
+    "more": ["language"],
+}
+
+
 def for_form() -> list[dict]:
-    """The cards and questions of the New production form."""
-    return [{"key": k, **{x: FORMATS[k][x] for x in ("icon", "name", "tagline", "live", "aspect",
-                                                    "ask", "placeholder", "picks", "more")}}
-            for k in ORDER]
+    """The cards and questions of the New production form (plus the music-only tile)."""
+    cards = [{"key": k, **{x: FORMATS[k][x] for x in ("icon", "name", "tagline", "live", "aspect",
+                                                     "ask", "placeholder", "picks", "more")}}
+             for k in ORDER]
+    at = next((i + 1 for i, c in enumerate(cards) if c["key"] == "music"), len(cards))
+    return cards[:at] + [dict(SONG_TILE)] + cards[at:]

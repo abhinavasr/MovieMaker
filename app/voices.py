@@ -588,24 +588,25 @@ async def _run_song(row, p: dict) -> None:
     form = {"audio_format": "wav", "batch_size": "1", "model": music.TURBO,
             "vocal_language": p.get("language") or "unknown", "inference_steps": "8",
             "shift": "3.0", "use_cot_caption": "false"}
-    if p.get("lyrics"):
-        form.update(prompt=style, lyrics=p["lyrics"], thinking="true")
-    else:
-        # Let the composer write it, then render with the person's style text.
-        async with httpx.AsyncClient(timeout=300.0) as client:
-            r = await client.post(f"{cfg.MUSIC_URL}/v1/create_sample", json={
-                "query": p["description"], "instrumental": False,
-                "vocal_language": p.get("language") or "unknown"})
-        body = r.json()
-        if r.status_code != 200 or body.get("code") != 200:
-            raise RuntimeError("writing the song failed")
-        song = body["data"]
-        form.update(prompt=", ".join(x for x in (song.get("caption") or p["description"],
-                                                 prof.get("style_caption")) if x),
-                    lyrics=song.get("lyrics") or "", thinking="true")
-        for ours, theirs in (("bpm", "bpm"), ("keyscale", "key_scale")):
-            if song.get(ours):
-                form[theirs] = str(song[ours])
+    if not p.get("lyrics"):
+        # 2026-12-12, the owner: the studio's own model writes the words and a second pass checks
+        # them -- never ACE-Step's composer (it wrote abusive Hindi about nothing asked for).
+        from app import lyricist
+        _set(row["id"], message="writing the lyrics")
+        try:
+            song = await lyricist.lyrics_for(p["description"], p.get("language"),
+                                             p.get("duration_s"))
+        except HTTPException as exc:
+            raise RuntimeError(str(exc.detail))
+        finally:
+            await lyricist.free_card()
+        p["lyrics"] = song["lyrics"].strip()[:4000]
+        if song.get("language") and not p.get("language"):
+            p["language"] = song["language"]
+            form["vocal_language"] = song["language"]
+        style = ", ".join(x for x in (p.get("style") or song.get("style") or "",
+                                      prof.get("style_caption") or "", "solo lead vocal") if x)
+    form.update(prompt=style, lyrics=p["lyrics"], thinking="true")
     for k, f in (("duration_s", "audio_duration"), ("bpm", "bpm"), ("key", "key_scale")):
         if p.get(k):
             form[f] = str(p[k])

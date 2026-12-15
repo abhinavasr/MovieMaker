@@ -89,8 +89,16 @@ def info(row) -> dict:
 
 
 async def save(user_id: str, thread_id: str, upload: UploadFile) -> dict:
-    name = Path(upload.filename or "file").name[:120] or "file"
-    kind = kind_of(name, upload.content_type or "")
+    limit = cfg.AGENT_UPLOAD_MB * 1024 * 1024
+    raw = await upload.read(limit + 1)
+    return save_bytes(user_id, thread_id, upload.filename or "file", upload.content_type or "",
+                      raw)
+
+
+def save_bytes(user_id: str, thread_id: str, filename: str, mime: str, raw: bytes) -> dict:
+    """A file for the conversation from bytes in hand (an upload, or an A2A file part)."""
+    name = Path(filename or "file").name[:120] or "file"
+    kind = kind_of(name, mime or "")
     if kind is None:
         raise HTTPException(400, f"{name}: this kind of file isn't supported. Pictures, audio, "
                                  "video, PDF, Word (.docx) and text files are.")
@@ -100,7 +108,6 @@ async def save(user_id: str, thread_id: str, upload: UploadFile) -> dict:
         raise HTTPException(400, f"a conversation holds at most {MAX_FILES_PER_THREAD} files; "
                                  "start a new one")
     limit = cfg.AGENT_UPLOAD_MB * 1024 * 1024
-    raw = await upload.read(limit + 1)
     if len(raw) > limit:
         raise HTTPException(413, f"{name} is over {cfg.AGENT_UPLOAD_MB} MB")
     if not raw:
@@ -112,7 +119,7 @@ async def save(user_id: str, thread_id: str, upload: UploadFile) -> dict:
     now = db.now()
     db.run("INSERT INTO agent_files (id, thread_id, user_id, num, name, kind, mime, size, path, "
            "status, info, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-           (fid, thread_id, user_id, num, name, kind, upload.content_type or "", len(raw),
+           (fid, thread_id, user_id, num, name, kind, mime or "", len(raw),
             str(path), "processing", "{}", now))
     asyncio.create_task(_process(fid))
     return view(db.one("SELECT * FROM agent_files WHERE id=?", (fid,)))

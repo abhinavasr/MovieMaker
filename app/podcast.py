@@ -1513,6 +1513,74 @@ async def _dress(pid: str, project, user, rid: str, name: str, outfit: str, desc
     return True
 
 
+# --------------------------------------------------------------------------- motion graphics
+
+def _role(lens: str, name: str) -> str:
+    """A lower third's second line from the host's lens ("MAHIRA SINGH argues YES: speech should
+    be restrictable where..." -> "Argues yes: speech should be restrictable where…")."""
+    t = re.sub(r"^\s*" + re.escape(name) + r"\s*", "", " ".join(str(lens or "").split()), flags=re.I)
+    m = re.match(r"argues\s+(yes|no)\b[\s:,\u2014-]*(.*)", t, re.I)
+    t = f"Argues {m.group(1).lower()}: {m.group(2)}" if m else t[:1].upper() + t[1:]
+    t = re.split(r"\s[\u2014\u2013]\s|\s-\s|;|\.\s|\(", t)[0].strip()   # the first clause reads whole
+    if len(t) > 75:                                   # the role line may wrap to two lines
+        cut = t[:75].rfind(",")
+        t = t[:cut] if cut > 28 else t[:75].rsplit(" ", 1)[0].rstrip(",;:- ") + "\u2026"
+    return t
+
+
+def _card_seconds(template: str, data: dict) -> float:
+    """Long enough to read (graphics/RULES.md: a line holds 0.5 s + 0.3 s a word, after its
+    entrance). 2026-12-08: a 5 s title card ended before its 24-word question could be read."""
+    words = lambda k: len(str(data.get(k) or "").split())
+    if template == "title":
+        return round(min(10.0, max(5.0, 1.5 + 0.5 + 0.3 * (words("question") + words("title") / 2) + 0.3)), 1)
+    if template == "segment":
+        return round(min(6.0, max(3.0, 0.7 + 0.5 + 0.3 * words("title") + 0.3)), 1)
+    return 5.0
+
+
+async def _card(pid: str, project, scene_id: str, user, label: str, template: str, data: dict,
+                seconds: float, position: int | None = None) -> str | None:
+    """A full-frame title/segment/end card: rendered now (CPU, a few seconds), its clip and a
+    still saved on the shot. Returns the shot id, or None when graphics are unavailable."""
+    from app import editor, graphics
+    params = db.params_of(project)
+    w, h = int(params.get("width", 864)), int(params.get("height", 480))
+    tmp = cfg.outputs_dir / project["id"] / f"card_{db.new_id('tmp')}.mp4"
+    try:
+        await asyncio.to_thread(graphics.render_sync, template, data, w, h, seconds, tmp)
+        pic = tmp.with_suffix(".png")
+        await asyncio.to_thread(graphics.still, tmp, max(0.5, seconds - 0.7), pic)
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("podcast %s: %s card skipped: %s", pid, template, exc)
+        return None
+    sid = editor.add_shot(project, scene_id, label, f"{template.title()} card: {label}", seconds,
+                          "INSERT", [], "graphic", position, None, user)
+    project = db.one("SELECT * FROM projects WHERE id=?", (project["id"],))
+    editor.edit_shot(project, sid, opts={"card": {"template": template, "data": data}})
+    out = cfg.outputs_dir / project["id"] / f"shot_{sid}.mp4"
+    tmp.replace(out)
+    aid = editor._store_picture(project["id"], "card.png", pic.read_bytes())
+    pic.unlink(missing_ok=True)
+    db.run("UPDATE shots SET asset_id=?, status='done', clip_path=? WHERE id=?", (aid, str(out), sid))
+    return sid
+
+
+async def _lower_third(project, name: str, role: str, seconds: float) -> dict | None:
+    """A transparent lower third for a host's first close-up, laid over it in the mix."""
+    from app import graphics
+    params = db.params_of(project)
+    out = cfg.uploads_dir / project["id"] / "graphics" / f"lower_{db.new_id('gfx')}.mov"
+    try:
+        await asyncio.to_thread(graphics.render_sync, "lower", {"name": name, "role": role},
+                                int(params.get("width", 864)), int(params.get("height", 480)),
+                                seconds, out, True)
+    except Exception as exc:                                   # noqa: BLE001
+        log.warning("lower third for %s skipped: %s", name, exc)
+        return None
+    return {"template": "lower", "path": str(out), "at": 0.5, "seconds": seconds}
+
+
 async def _build(pid: str, row, config: dict, state: dict) -> str:
     """The production: hosts (characters, looks drawn for the person to choose, voices
     designed from their description), the studio, a scene per segment, InfiniteTalk shots
@@ -1577,6 +1645,12 @@ async def _build(pid: str, row, config: dict, state: dict) -> str:
     looks = {k: " ".join((db.one("SELECT description FROM prod_refs WHERE id=?", (refs[k],))["description"]
                           or h["look"]).split())[:700] for k, h in (("A", a), ("B", b))}
     scenes = editor.scenes_of(project_id)
+    # Motion graphics (2026-12-08, HyperFrames in the `graphics` container): a title card, a card
+    # opening each later segment, an end card, and each host's name over their first close-up.
+    from app import graphics
+    gfx = graphics.enabled() and config.get("graphics", True) is not False
+    english = (config.get("language") or "English") == "English"
+    named: set[str] = set()
     for n, seg in enumerate(state["script"]):
         summary = (seg.get("point") or {}).get("debateQuestion") or \
             ("The hosts open the episode and frame the question." if seg["key"] == "opening"
@@ -1586,6 +1660,16 @@ async def _build(pid: str, row, config: dict, state: dict) -> str:
             editor.edit_scene(project, scene_id, seg["title"], summary, None, everyone)
         else:
             scene_id = editor.add_scene(project, seg["title"], summary, None, everyone)
+        project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
+        if gfx and n == 0:
+            show = config.get("show") or {}
+            d = {"kicker": (show.get("format") or "podcast").title() if english else "",
+                 "title": title, "question": show.get("question") or ""}
+            await _card(pid, project, scene_id, user, "Title", "title", d, _card_seconds("title", d))
+        elif gfx:
+            k = ("Closing" if seg.get("key") == "closing" else f"Part {n}") if english else f"{n}"
+            d = {"kicker": "" if k.lower() == seg["title"].strip().lower() else k, "title": seg["title"]}
+            await _card(pid, project, scene_id, user, seg["title"][:60], "segment", d, _card_seconds("segment", d))
         project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
         if n == 0:
             # The opening: the wide (the same frame as every two-shot), a quiet moment.
@@ -1651,6 +1735,13 @@ async def _build(pid: str, row, config: dict, state: dict) -> str:
                     min(cfg.TALK_MAX_SECONDS, math.ceil(length + 1.2)), "MCU",
                     [refs[who], studio], "longtalk", None, None, user)
                 opts = {"camera": refs[who]}
+                if gfx and who not in named:
+                    named.add(who)
+                    host = a if who == "A" else b
+                    ov = await _lower_third(project, names[who], _role(host.get("lens"), names[who]) if english else "",
+                                            min(6.0, max(3.0, length - 0.5)))
+                    if ov:
+                        opts["overlays"] = [ov]
             project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
             editor.edit_shot(project, sid, opts=opts)
             project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
@@ -1659,6 +1750,13 @@ async def _build(pid: str, row, config: dict, state: dict) -> str:
                 editor.add_script(project, sid, x["text"], refs[x["speaker"]], x["delivery"], at)
                 at += _est(x["text"]) + gap
             project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
+    if gfx and state["script"]:
+        project = db.one("SELECT * FROM projects WHERE id=?", (project_id,))
+        n_src = len(state.get("sources") or {})
+        await _card(pid, project, scene_id, user, "End", "end", {
+            "brand": (config.get("show") or {}).get("format", "").title() if english else "",
+            "title": title, "hosts": f"With {a['name']} & {b['name']}" if english else f"{a['name']} · {b['name']}",
+            "note": (f"{n_src} sources read · claims fact-checked" if n_src else "") if english else ""}, 5)
     # The hosts' and the studio's pictures, for the person to choose (characters first).
     for rid in (refs["A"], refs["B"], studio):
         r = db.one("SELECT image_id FROM prod_refs WHERE id=?", (rid,))

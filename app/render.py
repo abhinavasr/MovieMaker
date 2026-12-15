@@ -36,6 +36,14 @@ def queue_depth() -> int:
     return _queue.qsize()
 
 
+def queue_position(project_id: str) -> int | None:
+    """1-based place among renders waiting (the one rendering now counts as ahead), or None."""
+    waiting = list(getattr(_queue, "_queue", []))
+    if project_id not in waiting:
+        return None
+    return waiting.index(project_id) + 1 + (1 if _current.get("project_id") else 0)
+
+
 def current_project() -> str | None:
     return _current["project_id"]
 
@@ -104,6 +112,20 @@ def recover() -> int:
             # honour it rather than paying for the clip again.
             db.touch_project(row["id"], status="cancelled", message="cancelled by the user")
             continue
+        ff = db.params_of(row).get("_first_frame")
+        if ff and not db.one("SELECT 1 FROM assets WHERE project_id=? AND kind='image'",
+                             (row["id"],)):
+            # make_video's starting picture was still being drawn (2026-12-12): wait for it,
+            # then render -- never render a single clip without its picture.
+            from app import auth, mcp
+            u = db.one("SELECT * FROM users WHERE id=?", (row["user_id"],))
+            if u is not None:
+                user = auth.User(**{k: u[k] for k in u.keys() if k in auth.User.__dataclass_fields__})
+                mcp._bg.add(t := asyncio.get_event_loop().create_task(
+                    mcp._render_after_picture(user, row["id"], ff)))
+                t.add_done_callback(mcp._bg.discard)
+                picked += 1
+                continue
         picked += 1
         only = db.params_of(row).get("_render_only")
         if only:
@@ -381,10 +403,21 @@ async def _render_shot(project_id: str, shot, assets: dict, params: dict,
         await report(10, "preparing your footage")
         return await asyncio.to_thread(footage.conform_now, project_id, shot)
     if shot.get("make") == "graphic":
+        opts = json.loads(shot.get("opts") or "{}") if isinstance(shot.get("opts"), str) else (shot.get("opts") or {})
+        if opts.get("card"):
+            # A title / segment / end card: a HyperFrames template in the graphics container (CPU).
+            from app import graphics
+            card = opts["card"]
+            await report(10, "drawing the title card")
+            out = cfg.outputs_dir / project_id / f"shot_{shot['id']}.mp4"
+            await asyncio.to_thread(graphics.render_sync, card["template"], card.get("data") or {},
+                                    int(params.get("width", 480)), int(params.get("height", 864)),
+                                    float(shot.get("seconds") or 4), out)
+            db.run("UPDATE shots SET status='done', clip_path=? WHERE id=?", (str(out), shot["id"]))
+            return out
         # An animated chart, drawn by code on the CPU (app/charts.py): no WIS, no GPU.
         from app import charts
-        chart = json.loads(shot.get("opts") or "{}").get("chart") if isinstance(shot.get("opts"), str) \
-            else (shot.get("opts") or {}).get("chart")
+        chart = opts.get("chart")
         if not chart or not charts.valid(chart):
             raise RuntimeError("this chart shot has no valid chart data")
         await report(10, "drawing the animated chart")

@@ -3,7 +3,7 @@
 {% block body %}
 {% set au = "music" %}{% include "_audiotabs.html" %}
 <h1>Music</h1>
-<p class="muted">Songs with real vocals and lyrics, made with ACE-Step 1.5 on this studio’s GPU.
+<p class="muted">Songs with real vocals and lyrics, made with ACE-Step 1.5 (or ACE Music V1 Flash, if you choose it) on this studio’s GPU.
   Describe a song, write your own lyrics, or start from a track you already have. Up to
   {{ per_hour }} songs an hour.</p>
 
@@ -192,6 +192,15 @@
       </div>
     </details>
 
+    <div class="stack" id="model-row">
+      <label>Model
+        <select name="model" id="model-pick">
+          {% for k, label in models.items() %}<option value="{{ k }}">{{ label }}</option>{% endfor %}
+        </select>
+      </label>
+      <p class="hint">ACE-Step is the default. Flash is about twice as fast and strong on English songs and instrumentals, but it cannot sing Hindi: Hindi songs, and languages Flash lacks, are made with ACE-Step. A Flash song takes up to a minute longer to begin while its engine starts.</p>
+    </div>
+
     <div class="formbar">
       <button class="btn primary" type="submit">Create song</button>
       <span class="error" role="alert"></span>
@@ -236,9 +245,16 @@ function syncPanels() {
   ref.querySelectorAll('input, select').forEach(el => el.disabled = tab === 'audio');
   const lyr = document.getElementById('lyrics');
   if (tab === 'custom') lyr.disabled = document.getElementById('instrumental').checked;
+  // Flash only makes new songs (2026-12-13); a track edit always runs on ACE-Step.
+  const modelRow = document.getElementById('model-row');
+  modelRow.hidden = tab === 'audio';
+  document.getElementById('model-pick').disabled = tab === 'audio';
 }
 document.querySelectorAll('.tabs [data-tab]').forEach(b => b.addEventListener('click', () => {
   tab = b.dataset.tab; syncPanels(); }));
+{ const want = new URLSearchParams(location.search).get('model');
+  if (want && [...document.getElementById('model-pick').options].some(o => o.value === want))
+    document.getElementById('model-pick').value = want; }
 form.addEventListener('change', syncPanels);
 
 document.querySelectorAll('[data-describe]').forEach(b => b.addEventListener('click', () => {
@@ -283,7 +299,7 @@ function fillPickers() {
 
 function meta(it) {
   const r = it.result || {}, p = it.params || {};
-  return [it.task_label, p.instrumental ? 'instrumental' : '',
+  return [it.task_label, r.engine === 'flash' ? '⚡ Flash' : '', p.instrumental ? 'instrumental' : '',
           it.duration_s ? Math.round(it.duration_s) + ' s' : '',
           r.bpm ? r.bpm + ' bpm' : '', r.key || '', it.created].filter(Boolean).map(esc).join(' · ') +
     (it.deletes ? ` · <span class="${it.deletes.days_left < 14 ? 'expiring' : ''}">deleted on ${esc(it.deletes.deleted_on)}</span>` : '');
@@ -303,6 +319,7 @@ mediaPage({
         <strong>${esc(it.title)}</strong>
       </div>
       <div class="meta">${meta(it)}</div>
+      ${r.note ? `<div class="meta">${esc(r.note)}</div>` : ''}
       ${statusLine(it)}
       ${it.audio ? `<audio controls preload="none" src="${it.audio}"></audio>` : ''}
       ${r.lyrics && r.lyrics !== '[Instrumental]' ? `<details><summary>Lyrics</summary><pre>${esc(r.lyrics)}</pre></details>` : ''}

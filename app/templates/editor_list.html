@@ -25,6 +25,8 @@
 
     <label class="el-q" for="idea" id="ask">What's the story?</label>
     <textarea id="idea" name="story" rows="3" maxlength="20000"></textarea>
+    <input id="song-style" maxlength="1000" hidden aria-label="The sound of the song"
+      placeholder="The sound: genre, instruments, voice (e.g. acoustic pop, warm female vocal, 90 bpm)">
     <div id="picks" class="el-picks"></div>
     <div class="el-files" id="el-files" hidden>
       <span class="el-q">Your videos, photos and song</span>
@@ -134,7 +136,23 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
                  episode: "Opens in the editor; the assistant plans it as an episode: cold open, acts, a tag, standing sets.",
                  short: "Opens in the editor; the assistant plans a vertical short: a hook in the first 3 seconds, fast cuts.",
                  explainer: "Opens in the editor; the assistant plans narration over moving pictures.",
-                 music: "Opens in the editor; add the song there, and the assistant plans performance and story shots to it."};
+                 music: "Opens in the editor; add the song there, and the assistant plans performance and story shots to it.",
+                 song: "Makes just the song, no video. It opens on the Music page, where you can play, download, remix it or add it to a production."};
+  const songStyle = document.getElementById("song-style"), langSel = f.querySelector("select[name=language]");
+  const SONG_ASK = {describe: ["What should the song be about?", "A happy Hindi song about our dog Bruno, with dholak and flute."],
+                    mine: ["Your lyrics", "[Verse]\nWake up, the sun is on the hill\n…\n\n[Chorus]\n…"],
+                    instrumental: ["What should the music sound like?", "Calm piano and soft strings for a sunrise travel video, slow and hopeful."]};
+  function songForm() {
+    // The Music tile (2026-12-13): the words choice reshapes the question; "my own lyrics" asks for the sound too.
+    const on = fmt === "song", w = answers.words || "describe";
+    songStyle.hidden = !(on && w === "mine");
+    document.getElementById("aspects").hidden = on;
+    let auto = langSel.querySelector("option[data-auto]");
+    if (on && !auto) { auto = new Option("Auto (from your words)", ""); auto.dataset.auto = "1"; langSel.prepend(auto); langSel.value = ""; }
+    if (!on && auto) { if (langSel.value === "") langSel.selectedIndex = 1; auto.remove(); }
+    if (on) { document.getElementById("ask").textContent = SONG_ASK[w][0]; idea.placeholder = SONG_ASK[w][1];
+              document.getElementById("go").textContent = "Make the song →"; }
+  }
   let fmt = "free", answers = {};
   const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
   function pickRow(p) {
@@ -159,6 +177,7 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
     hint.textContent = HINTS[key] || "";
     filesBox.hidden = key !== "footage";
     paintFiles();
+    songForm();
   }
   document.querySelectorAll(".el-fmt").forEach((b) => b.addEventListener("click", () => choose(b.dataset.fmt)));
   picksBox.addEventListener("click", (e) => {
@@ -177,6 +196,7 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
     }
     row.querySelectorAll(".chip").forEach((x) => x.classList.toggle("on", x === c));
     answers[key] = isNaN(Number(c.dataset.v)) ? c.dataset.v : Number(c.dataset.v);
+    if (fmt === "song") songForm();
   });
   // The person's own footage, chosen right here (2026-11-30: "how will user attach video and
   // clips?"). Files go up after the production is made; the editor opens when they are in.
@@ -238,6 +258,26 @@ document.querySelectorAll("[data-del]").forEach((b) => b.addEventListener("click
     const d = new FormData(f), go = document.getElementById("go");
     const text = (d.get("story") || "").trim(), title = (d.get("title") || "").trim();
     let url = "/api/editor", body, next;
+    if (fmt === "song") {
+      const w = answers.words || "describe", lang = d.get("language") || "";
+      if (!text) { idea.focus(); hint.textContent = w === "mine" ? "Paste your lyrics." : "Say what the song should be about."; return; }
+      if (lang === "Burmese") { hint.textContent = "Songs can't be sung in Burmese yet; choose another language."; return; }
+      const fd = new FormData();
+      if (w === "mine") { fd.append("task", "custom"); fd.append("lyrics", text); fd.append("style", songStyle.value.trim()); }
+      else { fd.append("task", "describe"); fd.append("description", text); if (w === "instrumental") fd.append("instrumental", "on"); }
+      if (answers.length) fd.append("duration", answers.length);
+      if (lang) fd.append("language", lang);
+      fd.append("model", answers.model || "ace-step");
+      if (title) fd.append("title", title);
+      go.disabled = true; hint.textContent = "Starting your song…";
+      try {
+        const r = await fetch("/api/music", {method: "POST", body: fd, headers: {Accept: "application/json"}});
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(j.detail || j.error || `HTTP ${r.status}`);
+        location.href = `/music?made=${encodeURIComponent(j.id)}`;
+      } catch (err) { hint.textContent = err.message; go.disabled = false; }
+      return;
+    }
     if (fmt === "podcast") {
       if (!text) { idea.focus(); hint.textContent = "Say what they should talk about."; return; }
       const hosts = Array.isArray(answers.hosts) ? answers.hosts : [];

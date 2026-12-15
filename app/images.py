@@ -233,6 +233,14 @@ async def create(user: auth.User, prompt: str, sources: list[tuple[str, bytes]],
     return image_id
 
 
+_queue: dict[str, dict] = {}
+
+
+def queue_info(image_id: str) -> dict:
+    """Queue position / estimated wait / WIS message from the last refresh of a queued picture."""
+    return _queue.get(image_id) or {}
+
+
 async def refresh(image_id: str):
     """Ask WIS once about a picture that is not finished, and record the answer."""
     row = db.one("SELECT * FROM images WHERE id=?", (image_id,))
@@ -257,6 +265,12 @@ async def refresh(image_id: str):
         # dropped source is a number that can be checked, not prose.
         if row["sources"] and applied is not None and int(applied) < row["sources"]:
             notes.append(f"only {applied} of {row['sources']} source picture(s) were used")
+        # WIS says where a queued job stands; kept in memory for get_image (2026-12-12: a picture
+        # sat "queued, progress 0" for 3 minutes with nothing to tell the person).
+        _queue[image_id] = {k: job.raw.get(k) for k in ("queue_position", "estimated_seconds")
+                            if job.raw.get(k)}
+        if job.message and job.status in ("queued", "running"):
+            _queue[image_id]["message"] = job.message
         fields = {"status": job.status, "progress": job.progress,
                   "notes": json.dumps(notes) if notes else None,
                   "references_applied": applied}
@@ -279,7 +293,10 @@ async def refresh(image_id: str):
         db.run(f"UPDATE images SET {sets}, updated_at=? WHERE id=?",
                (*fields.values(), db.now(), image_id))
     _locks.pop(image_id, None)
-    return db.one("SELECT * FROM images WHERE id=?", (image_id,))
+    row = db.one("SELECT * FROM images WHERE id=?", (image_id,))
+    if row["status"] in TERMINAL:
+        _queue.pop(image_id, None)
+    return row
 
 
 async def sweep_loop(every: float = 60.0, min_age: float = 20.0, batch: int = 25) -> None:

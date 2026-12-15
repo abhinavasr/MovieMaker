@@ -157,11 +157,20 @@ VoxCPM2 (Thiri, Nandar, Kyaw, U_Ba or a clone; detected automatically). Hindi: n
 (Meera default, Anaya, Arjun, Vikram) or the Qwen voices. Poll get_speech; give audio_url.
 SONGS generate_music (ACE-Step 1.5): a one-sentence description (lyrics written for you) or your own
 lyrics with [Verse]/[Chorus] and a style, optional reference track; also cover, repaint, stem,
-add a layer, extend, accompany. Queued behind pictures/videos; poll get_music.
+add a layer, extend, accompany. Described songs get their words from the studio's own writer,
+checked family-safe and on the subject before singing. Karaoke (the song without its singer):
+task extract + track instrumental. Queued behind pictures/videos; poll get_music.
 PERSONAL VOICES: the person trains their own voice in the browser (get_voice_upload_link); then
 resing_song, sing_song, speak_as_voice; poll get_voice_job. Voices are private and kept until
 deleted. Files: a picture in the chat -> add_file; a local file reachable from a shell ->
 get_upload_link; public URLs -> add_media.
+ONE SHORT VIDEO: make_video in one call -> poll get_status. From words alone (the studio draws the
+starting picture first, ~20 s), from a picture (`file`/`base64`/`image_id`), or by restyling the
+person's own video (a video file up to 95 MB; prompt = the new look; action and sound kept, first
+14 s). The long way, for control: create_project(mode single) -> add_file -> render_video, or for a
+video create_project(mode storyboard, format free) -> add_file(video, `change`) -> render_video.
+Editor productions: get_status mixes the sound in after the render ("mixing the sound into the
+film") before it gives video_url.
 
 
 
@@ -175,7 +184,8 @@ talk2    two people in the picture talk, speaker 1 then 2; a line/voice each.
 motion   the person copies a video's movements exactly (Wan Animate 2; set_scene_video). SILENT.
 recast   the person in the scene picture replaces someone in a video, keeping its motion, place
          and sound (Viggle Remake; opts.who).
-restyle  change a video's look, keeping its sound (opts.change).
+restyle  change a video's look, keeping its sound (opts.change). A video file given to add_file
+         with `change` becomes a new restyle scene by itself.
 Keep the camera medium or wide unless a close-up is asked for. See get_guide("sound").
 
 

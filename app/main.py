@@ -23,7 +23,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                PlainTextResponse, RedirectResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from app import (agent, agentfiles, auth, batiyao, editor, db, feedback, footage, library, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
+from app import (a2a, agent, agentfiles, auth, batiyao, editor, db, feedback, footage, library, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
                  voices, wis)
 from app.config import cfg
 
@@ -46,6 +46,7 @@ templates.env.globals["batiyao_on"] = lambda: batiyao.enabled()
 async def lifespan(app: FastAPI):
     cfg.validate()
     db.init()
+    a2a.init()
     auth.ensure_admin()
     auth.purge_expired()
     if not render.ffmpeg_available():
@@ -56,6 +57,7 @@ async def lifespan(app: FastAPI):
     gpuqueue.register("voice_jobs", voices.run)
     gpu_task = asyncio.create_task(gpuqueue.worker())
     asyncio.create_task(_reap_loop())
+    asyncio.create_task(a2a.sweep_loop())      # paid A2A tasks: finish + settle (2026-12-14)
     asyncio.create_task(images.sweep_loop())   # finished pictures nobody asked about (2026-12-05)
     from app import crew as _crew
     _crew.resume_all()                          # crews that were running before a restart (2026-12-05)
@@ -93,8 +95,8 @@ app.mount("/static", StaticFiles(directory=str(BASE / "static")), name="static")
 # "*" is never combined with Allow-Credentials, so a website can't ride a signed-in
 # browser session; it needs a token of its own. The pages' cookie API (/api/*) gets no
 # CORS at all.
-CORS_PREFIXES = ("/mcp", "/v1/", "/oauth/", "/.well-known/", "/dev", "/i/", "/s/", "/m/",
-                 "/v/", "/a/")
+CORS_PREFIXES = ("/mcp", "/a2a", "/v1/", "/oauth/", "/.well-known/", "/dev", "/i/", "/s/", "/m/",
+                 "/v/", "/a/", "/skills/", "/llms.txt")
 CORS_ROOT = {"/", "/healthz", "/install"}
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -127,6 +129,7 @@ async def _cors(request: Request, call_next):
 
 
 app.include_router(oauth.router)
+app.include_router(a2a.router)
 app.include_router(mcp.router)
 app.include_router(voices.router)
 app.include_router(styles.router)
@@ -361,6 +364,7 @@ async def admin_page(request: Request, created: str = "", password: str = ""):
             "id": row["id"], "username": row["username"], "note": row["note"] or "",
             "created": _iso(row["created_at"]), "expires": _iso(row["expires_at"]) or "never",
             "projects": row["projects"], "unlimited": bool(row["unlimited"]),
+            "mcp": bool(row["mcp_enabled"]),
             "state": "disabled" if row["disabled"] else ("expired" if expired else "active"),
         })
     return templates.TemplateResponse("admin.html", {
@@ -420,6 +424,9 @@ async def admin_action(request: Request, user_id: str, action: str,
     elif action in ("unlimited", "limited"):
         db.run("UPDATE users SET unlimited=? WHERE id=?",
                (1 if action == "unlimited" else 0, user_id))
+    elif action in ("mcp_on", "mcp_off"):
+        db.run("UPDATE users SET mcp_enabled=? WHERE id=?",
+               (1 if action == "mcp_on" else 0, user_id))
     elif action == "extend":
         base = max(row["expires_at"] or db.now(), db.now())
         db.run("UPDATE users SET expires_at=? WHERE id=?",
@@ -844,7 +851,8 @@ async def music_page(request: Request):
         "request": request, "user": user, "tasks": music.TASKS, "tracks": music.TRACKS,
         "languages": music.LANGUAGES, "max_lyrics": music.MAX_LYRICS,
         "max_prompt": music.MAX_PROMPT, "min_s": music.MIN_S, "max_s": music.MAX_S,
-        "per_hour": cfg.USER_MUSIC_PER_HOUR, "projects": _projects_of(user)})
+        "per_hour": cfg.USER_MUSIC_PER_HOUR, "projects": _projects_of(user),
+        "models": music.MODELS})
 
 
 @app.get("/api/music")
@@ -883,7 +891,7 @@ async def music_create(request: Request):
         source_music_id=None if (getattr(form.get("source_file"), "filename", "")
                                  or not form.get("source_music_id"))
         else str(form["source_music_id"]),
-        reference=await audio("reference"))
+        reference=await audio("reference"), model=str(form.get("model") or "") or None)
     return {"id": music_id}
 
 
@@ -959,6 +967,10 @@ async def signed_video(project_id: str, exp: int, sig: str, download: int = 0):
     """The finished video, for a link handed out by an assistant."""
     project = service.check_signed("video", project_id, exp, sig)
     path = project["output_path"]
+    if db.params_of(project).get("editor"):
+        from app import editor
+        mix = editor.fresh_mix(project)          # the film with its sound mixed in, when made
+        path = str(mix) if mix else path
     if not path or not Path(path).exists():
         raise HTTPException(404, "this project has no finished video")
     safe = "".join(c for c in (project["title"] or "video") if c.isalnum() or c in " -_").strip()

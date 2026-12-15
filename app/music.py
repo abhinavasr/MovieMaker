@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import shutil
 import os
 from pathlib import Path
 
@@ -46,9 +48,11 @@ from fastapi import HTTPException
 from app import auth, db, gpuqueue, service
 from app.config import cfg
 
+log = __import__("logging").getLogger("studio.music")
+
 TERMINAL = {"succeeded", "failed"}
 TASKS = {
-    "describe": "Describe it — the model writes lyrics and style",
+    "describe": "Describe it — the studio writes checked lyrics and the style",
     "custom": "Your lyrics and style (or instrumental)",
     "cover": "Cover a track in a new style",
     "repaint": "Redo one section of a track",
@@ -64,12 +68,30 @@ SUNG_TASKS = {"cover", "repaint", "extend"}
 VOCAL_TRACKS = {"vocals", "backing_vocals"}
 TRACKS = ["vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard", "strings",
           "synth", "percussion", "brass", "woodwinds", "fx"]
+# 2026-12-12, the owner ("add it"): extract track "instrumental" = everything but the voices, the
+# song without its singer (karaoke). ACE-Step can only pull ONE stem out, so this runs the voice
+# service's UVR MDX-NET separator (the one resing uses), which is made for it.
+INSTRUMENTAL = "instrumental"
 LANGUAGES = {"en": "English", "hi": "Hindi", "zh": "Chinese", "ja": "Japanese",
              "ko": "Korean", "es": "Spanish", "fr": "French", "de": "German",
              "pt": "Portuguese", "it": "Italian", "ru": "Russian", "ar": "Arabic",
              "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "mr": "Marathi",
              "pa": "Punjabi", "ur": "Urdu", "sa": "Sanskrit", "unknown": "Auto"}
 TURBO = "acestep-v15-xl-turbo"
+# 2026-12-13, the owner: ACE Music V1 Flash as an OPTIONAL model ("leave the existing as default
+# and flash as optional"). Measured on our 4090 (~/acemusic-eval): about twice as fast, better
+# instrumentals and clearer English lyrics, but Hindi sung as gibberish (Whisper CER 0.91 vs
+# ACE-Step 0.43), and it only makes new songs. So a "flash" request is made with ACE-Step instead
+# -- with a note saying so -- for the edit tasks, a style-reference track, Hindi, the languages
+# Flash does not list, and lyrics written in those scripts.
+MODELS = {"ace-step": "ACE-Step 1.5 (default)",
+          "flash": "⚡ ACE Music Flash (faster)"}
+DEFAULT_MODEL = "ace-step"
+FLASH_MODEL = "ace-music-v1-flash"
+FLASH_LANGUAGES = {"en", "zh", "ja", "ko", "es", "fr", "de", "pt", "it", "ru", "unknown"}
+# Arabic/Urdu, the Indic scripts (Devanagari .. Sinhala) and Myanmar.
+_NOT_FLASH_SCRIPT = re.compile("[\u0600-\u06ff\u0900-\u0dff\u1000-\u109f]")
+FLASH_NEED_MB = 18500          # measured 16.5 GB held while it runs
 BASE = "acestep-v15-xl-base"
 MAX_LYRICS = 4000
 MAX_PROMPT = 1000
@@ -187,8 +209,9 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
                  track: str = "", instruments: list[str] | None = None,
                  add_seconds=None, title: str = "", source: bytes | None = None,
                  source_music_id: str | None = None,
-                 reference: bytes | None = None) -> str:
+                 reference: bytes | None = None, model: str | None = None) -> str:
     task = (task or "custom").strip()
+    model = model_name(model)
     if task not in TASKS:
         raise HTTPException(400, f"task must be one of {', '.join(TASKS)}")
     description, style, lyrics = (description or "").strip(), (style or "").strip(), \
@@ -205,10 +228,17 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
     if task in SOURCE_TASKS and source is None:
         raise HTTPException(400, f"{task} works on an existing track — give a source song")
     if task not in SOURCE_TASKS and source is not None:
-        raise HTTPException(400, "a source track is only used by cover, repaint, extract, "
-                                 "add_layer and extend; for a style hint use the reference")
-    if task in ("extract", "add_layer") and track not in TRACKS:
-        raise HTTPException(400, f"choose a track: {', '.join(TRACKS)}")
+        # 2026-12-12: say what to change (the Batiyao app feeds this back to correct its call).
+        raise HTTPException(400, (
+            f"task {task} makes a new song and takes no source_* track: to re-sing or change that "
+            "track set task to cover (or repaint, extract, add_layer, extend, accompany); to make "
+            "a new song that sounds like it, send it as reference_base64 (or reference_file / "
+            "reference_url) instead"))
+    if task in ("extract", "add_layer") and track not in TRACKS and \
+            not (task == "extract" and track == INSTRUMENTAL):
+        raise HTTPException(400, f"choose a track: {', '.join(TRACKS)}"
+                                 + (f", or {INSTRUMENTAL} (the song without its singer)"
+                                    if task == "extract" else ""))
     if task == "cover" and not style:
         raise HTTPException(400, "describe the new sound for the cover, e.g. \"jazz, smoky "
                                  "female vocal, upright bass, brushed drums\"")
@@ -245,6 +275,7 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
     if rate_limited(user.id):
         raise HTTPException(429, f"you have made {cfg.USER_MUSIC_PER_HOUR} songs in the last "
                                  "hour, which is the limit for this account")
+    lyrics_by = "person" if lyrics else ""
     src_wav = await _to_wav(source, "source track") if source is not None else None
     ref_wav = await _to_wav(reference, "reference track", 60) if reference is not None else None
 
@@ -276,7 +307,8 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
               "strength": strength, "start": start, "end": end, "track": track,
               "instruments": instruments, "add_seconds": add_seconds,
               "src_seconds": src_seconds, "src_style": src_style, "src_lyrics": src_lyrics,
-              "has_source": src_wav is not None, "has_reference": ref_wav is not None}
+              "has_source": src_wav is not None, "has_reference": ref_wav is not None,
+              "lyrics_by": lyrics_by, "model": model}
     title = (title or "").strip()[:120] or (description or style or lyrics.split("\n")[0]
                                            or TASKS[task])[:80]
     db.run("INSERT INTO music (id,user_id,task,title,params,status,message,created_at,"
@@ -285,6 +317,41 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
             db.now(), db.now()))
     gpuqueue.kick()
     return music_id
+
+
+def model_name(value) -> str:
+    """"ace-step" (the default) or "flash", from what a person or an agent typed."""
+    v = str(value or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if v in ("", "default", "ace-step", "acestep", "ace-step-1.5", "ace-step-1-5", "ace"):
+        return DEFAULT_MODEL
+    if "flash" in v:
+        return "flash"
+    raise HTTPException(400, f"model must be one of: {', '.join(MODELS)} (ace-step is the default)")
+
+
+def flash_refusal(task: str, p: dict) -> str | None:
+    """Why a song asked of Flash is made with ACE-Step instead, or None when Flash can make it."""
+    if task not in ("custom", "describe"):
+        return "Flash only makes new songs, so this was made with ACE-Step."
+    if p.get("has_reference"):
+        return "Flash cannot follow a style-reference track, so this was made with ACE-Step."
+    lang = p.get("language") or "unknown"
+    if lang not in FLASH_LANGUAGES:
+        return (f"Flash cannot sing {LANGUAGES.get(lang, lang)} well, so this was made with "
+                "ACE-Step.")
+    if not p.get("instrumental") and _NOT_FLASH_SCRIPT.search(p.get("lyrics") or ""):
+        return "Flash cannot sing lyrics in this script well, so this was made with ACE-Step."
+    return None
+
+
+def wants_flash(row) -> bool:
+    """For the GPU queue: this job will most likely run on Flash (it needs more free memory)."""
+    try:
+        p = json.loads(row["params"] or "{}")
+    except (ValueError, TypeError):
+        return False
+    return p.get("model") == "flash" and row["task"] in ("custom", "describe") and \
+        flash_refusal(row["task"], {**p, "language": p.get("language") or "unknown"}) is None
 
 
 def _model(task: str) -> str:
@@ -397,12 +464,171 @@ async def _compose_first(client: httpx.AsyncClient, p: dict, form: dict) -> dict
 
 def _oom(text: str) -> bool:
     t = (text or "").lower()
-    return "out of memory" in t or "cuda oom" in t or "outofmemory" in t
+    return ("out of memory" in t or "cuda oom" in t or "outofmemory" in t
+            or "no available memory for the cache blocks" in t or "insufficient memory" in t)
+
+
+async def _run_instrumental(row, p: dict) -> None:
+    """The source song without its singer, from the voice service's vocal separator."""
+    from app import voices
+    music_id = row["id"]
+    db.run("UPDATE music SET message=?, updated_at=? WHERE id=?",
+           ("separating the singer from the music", db.now(), music_id))
+    job = "sep_" + music_id.split("_", 1)[-1]          # the voice service wants abc_<alnum>
+    await voices._rvc("POST", "/separate", data={"job": job}, timeout=1800.0,
+                      files={"file": ("song.wav", _input_path(music_id, "src").read_bytes(),
+                                      "audio/wav")})
+    work = cfg.music_dir / row["user_id"] / f"{music_id}.sep"
+    got = await voices._rvc_fetch(job, ["music.wav"], work)
+    if "music.wav" not in got:
+        raise RuntimeError("the vocal separator gave no music track")
+    dest = cfg.music_dir / row["user_id"]
+    path, part = dest / f"{music_id}.mp3", dest / f"{music_id}.part.mp3"
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-y", "-i", str(work / "music.wav"), "-codec:a", "libmp3lame",
+        "-q:a", "2", str(part), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    _, err = await proc.communicate()
+    shutil.rmtree(work, ignore_errors=True)
+    if proc.returncode != 0:
+        raise RuntimeError(f"could not encode the music track: {err.decode()[-200:]}")
+    os.replace(part, path)
+    duration = await _probe_seconds(path)
+    result = {"lyrics": "", "style": "the song without its singer", "track": INSTRUMENTAL,
+              "duration_s": duration, "model": "UVR-MDX-NET-Voc_FT (vocal separator)"}
+    db.run("UPDATE music SET status='succeeded', path=?, duration_s=?, result_meta=?, "
+           "message=NULL, updated_at=? WHERE id=?",
+           (str(path), duration, json.dumps(result), db.now(), music_id))
+    for which in ("src", "ref"):
+        _input_path(music_id, which).unlink(missing_ok=True)
+
+
+async def _flash_stop() -> None:
+    """Shut the Flash engine down and wait until it has gone, so the card is free again."""
+    try:
+        async with httpx.AsyncClient(timeout=150.0) as client:
+            await client.post(f"{cfg.MUSIC_FLASH_URL}/stop")
+    except httpx.HTTPError as exc:
+        log.warning("could not stop the Flash engine (%s); its idle timer will", exc)
+
+
+async def _flash_plan(client: httpx.AsyncClient, sid: str) -> dict:
+    """The plan Flash wrote (bpm, keyscale, timesignature, duration, language), from its events."""
+    since = 0
+    for _ in range(8):
+        r = await client.get(f"{cfg.MUSIC_FLASH_URL}/api/sessions/{sid}/events",
+                             params={"since": since})
+        if r.status_code != 200:
+            break
+        events = r.json().get("events") or []
+        for e in events:
+            if e.get("event") == "metadata":
+                return e.get("metadata") or {}
+        if len(events) < 256:
+            break
+        since += len(events)
+    return {}
+
+
+async def _run_flash(row, p: dict, task: str) -> None:
+    """One new song on ACE Music V1 Flash: start the engine, make it, always stop the engine."""
+    music_id = row["id"]
+    instrumental = bool(p.get("instrumental"))
+    style = (p.get("style") or "").strip()
+    caption = ", ".join(x for x in ((p.get("description") or "").strip() if task == "describe"
+                                    or not style else "", style) if x)
+    if instrumental and "instrumental" not in caption.lower():
+        caption = (caption + ", " if caption else "") + "instrumental, no vocals"
+    caption = caption or "a song with a clear lead vocal, arranged to suit the lyrics"
+    lyrics = "" if instrumental else (p.get("lyrics") or "").strip()
+    body = {"caption": caption[:MAX_PROMPT], "lyrics": lyrics, "max_duration": MAX_S}
+    if p.get("duration"):
+        body["duration"] = float(p["duration"])
+    if p.get("seed") is not None:
+        body["seed"] = int(p["seed"])
+    if p.get("bpm"):
+        body["bpm"] = int(p["bpm"])
+    if p.get("key"):
+        body["keyscale"] = p["key"]
+    if p.get("time_signature"):
+        body["timesignature"] = int(p["time_signature"])
+    db.run("UPDATE music SET message=?, updated_at=? WHERE id=?",
+           ("starting the Flash engine", db.now(), music_id))
+    from app import lyricist
+    await lyricist.free_card()          # qwen4 must be off the card: Flash holds ~16.5 GB
+    try:
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            try:
+                r = await client.post(f"{cfg.MUSIC_FLASH_URL}/start", timeout=600.0)
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"the Flash music engine is unreachable ({type(exc).__name__})")
+            if r.status_code != 200:
+                detail = ""
+                try:
+                    detail = str(r.json().get("error") or "")
+                except ValueError:
+                    detail = r.text
+                if _oom(detail):
+                    raise gpuqueue.Busy()
+                raise RuntimeError(f"the Flash engine did not start: {detail[:300]}")
+            db.run("UPDATE music SET message=?, updated_at=? WHERE id=?",
+                   ("generating with Flash", db.now(), music_id))
+            r = await client.post(f"{cfg.MUSIC_FLASH_URL}/api/sessions", json=body)
+            if r.status_code >= 400:
+                raise RuntimeError(f"Flash refused the song: {r.text[:300]}")
+            sid = r.json()["id"]
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + JOB_TIMEOUT_S
+            while True:
+                await asyncio.sleep(2)
+                s = (await client.get(f"{cfg.MUSIC_FLASH_URL}/api/sessions/{sid}")).json()
+                status = s.get("status")
+                if status == "complete":
+                    break
+                if status in ("failed", "stopped"):
+                    ev = (await client.get(f"{cfg.MUSIC_FLASH_URL}/api/sessions/{sid}/events",
+                                           params={"since": 0})).json().get("events") or []
+                    msg = next((e.get("message") for e in reversed(ev)
+                                if e.get("event") == "error"), "") or status
+                    if _oom(msg):
+                        raise gpuqueue.Busy()
+                    raise RuntimeError(f"the song failed: {msg[:300]}")
+                if loop.time() > deadline:
+                    raise RuntimeError(f"the song took longer than {JOB_TIMEOUT_S // 60} minutes")
+            audio = await client.get(f"{cfg.MUSIC_FLASH_URL}/api/sessions/{sid}/mp3",
+                                     timeout=300.0)
+            audio.raise_for_status()
+            plan = await _flash_plan(client, sid)
+            seed = (s.get("options") or {}).get("seed")
+            try:      # Flash keeps a library of its own; the studio's copy is the one that counts
+                await client.post(f"{cfg.MUSIC_FLASH_URL}/api/library",
+                                  json={"action": "delete_song", "id": sid})
+            except httpx.HTTPError:
+                pass
+    finally:
+        await _flash_stop()
+    dest = cfg.music_dir / row["user_id"]
+    dest.mkdir(parents=True, exist_ok=True)
+    path, part = dest / f"{music_id}.mp3", dest / f"{music_id}.part"
+    part.write_bytes(audio.content)
+    os.replace(part, path)
+    result = {"lyrics": lyrics, "style": caption[:MAX_PROMPT], "bpm": plan.get("bpm"),
+              "key": plan.get("keyscale"), "time_signature": plan.get("timesignature"),
+              "duration_s": plan.get("duration"), "seed": seed, "model": FLASH_MODEL,
+              "engine": "flash"}
+    duration = await _probe_seconds(path)
+    db.run("UPDATE music SET status='succeeded', path=?, duration_s=?, result_meta=?, "
+           "message=NULL, updated_at=? WHERE id=?",
+           (str(path), duration, json.dumps(result), db.now(), music_id))
+    for which in ("src", "ref"):
+        _input_path(music_id, which).unlink(missing_ok=True)
 
 
 async def run(row) -> None:
     """Called by the GPU queue when the card is free. Raises gpuqueue.Busy on a full GPU."""
     music_id, task, p = row["id"], row["task"], json.loads(row["params"])
+    if task == "extract" and p.get("track") == INSTRUMENTAL:
+        await _run_instrumental(row, p)
+        return
     files = {}
     if p.get("has_source"):
         files["src_audio"] = ("source.wav", _input_path(music_id, "src").read_bytes(),
@@ -410,6 +636,35 @@ async def run(row) -> None:
     if p.get("has_reference"):
         files["reference_audio"] = ("reference.wav", _input_path(music_id, "ref").read_bytes(),
                                     "audio/wav")
+    if task == "describe" and not p["instrumental"] and not p.get("lyrics"):
+        # 2026-12-12, the owner: the studio's own model writes the words and a second pass checks
+        # them; ACE-Step's 4B composer wrote abusive Hindi lyrics about nothing that was asked.
+        # Done here, in the job, so generate_music still returns at once.
+        from app import lyricist
+        db.run("UPDATE music SET message=?, updated_at=? WHERE id=?",
+               ("writing the lyrics", db.now(), music_id))
+        try:
+            song = await lyricist.lyrics_for(p["description"], None if p["language"] == "unknown"
+                                             else p["language"], p.get("duration"))
+        except HTTPException as exc:
+            raise RuntimeError(str(exc.detail))
+        finally:
+            await lyricist.free_card()
+        p["lyrics"] = song["lyrics"].strip()[:MAX_LYRICS]
+        p["style"] = p.get("style") or (song.get("style") or "").strip()[:MAX_PROMPT]
+        if p["language"] == "unknown" and song.get("language") in LANGUAGES:
+            p["language"] = song["language"]
+        p["lyrics_by"] = "studio lyricist (checked)"
+        task = "custom"
+        # Kept, so a retry after a busy GPU sings the same checked words.
+        db.run("UPDATE music SET task=?, params=?, message=?, updated_at=? WHERE id=?",
+               (task, json.dumps(p), "queued", db.now(), music_id))
+    if p.get("model") == "flash":
+        why = flash_refusal(task, p)
+        if why is None:
+            await _run_flash(row, p, task)
+            return
+        p["model_note"] = why
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             form = _form(task, p)
@@ -472,7 +727,10 @@ async def run(row) -> None:
               "bpm": metas.get("bpm"), "key": metas.get("keyscale"),
               "time_signature": metas.get("timesignature"),
               "duration_s": metas.get("duration"), "seed": first.get("seed_value"),
-              "model": first.get("dit_model"), "composer": first.get("lm_model")}
+              "model": first.get("dit_model"), "composer": first.get("lm_model"),
+              "engine": "ace-step"}
+    if p.get("model_note"):
+        result["note"] = p["model_note"]
     duration = await _probe_seconds(path)
     db.run("UPDATE music SET status='succeeded', path=?, duration_s=?, result_meta=?, "
            "message=NULL, updated_at=? WHERE id=?",

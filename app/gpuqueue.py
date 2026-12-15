@@ -185,6 +185,12 @@ def _need_mb(kind: str, row_id: str, job_kind) -> int | None:
     """A per-job VRAM need where it differs from the table's NEED_MB."""
     if job_kind == "style_train":
         return STYLE_TRAIN_MB
+    if kind == "music":
+        # The optional Flash model holds ~16.5 GB while it runs (2026-12-13).
+        from app import music
+        row = db.one("SELECT task, params FROM music WHERE id=?", (row_id,))
+        if row and music.wants_flash(row):
+            return music.FLASH_NEED_MB
     if kind == "speech":
         row = db.one("SELECT language, voice, instruct FROM speech WHERE id=?", (row_id,))
         from app import speech

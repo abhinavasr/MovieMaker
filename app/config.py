@@ -44,6 +44,9 @@ class Config:
     TTS_URL = _s("STUDIO_TTS_URL", "http://tts:8097").rstrip("/")
     # Burmese speech: VoxCPM2 in its own container (`tts-my` in compose), same contract.
     TTS_MY_URL = _s("STUDIO_TTS_MY_URL", "http://tts-my:8098").rstrip("/")
+    # Motion graphics (title/segment/end cards, lower thirds): HyperFrames templates in their own
+    # CPU container (`graphics` in compose, ~/story-studio/graphics). Empty = off.
+    GRAPHICS_URL = _s("STUDIO_GRAPHICS_URL", "http://graphics:8100").rstrip("/")
     # Higgs TTS 3: cloned character voices in English and Hindi, with emotion (2026-11-30).
     # Empty = off (clones go to VoxCPM2 / Qwen as before).
     TTS_HIGGS_URL = _s("STUDIO_TTS_HIGGS_URL", "http://tts-higgs:8099").rstrip("/")
@@ -53,6 +56,9 @@ class Config:
     VAGDHENU_KEY = _s("STUDIO_VAGDHENU_KEY", "")
     # Music. The studio's own ACE-Step 1.5 container (`music` in compose).
     MUSIC_URL = _s("STUDIO_MUSIC_URL", "http://music:8001").rstrip("/")
+    # ACE Music V1 Flash, the optional music model (2026-12-13): the on-demand shim in
+    # music-flash/shim.py. ACE-Step (MUSIC_URL) stays the default.
+    MUSIC_FLASH_URL = _s("STUDIO_MUSIC_FLASH_URL", "http://music-flash:8002").rstrip("/")
     RVC_URL = _s("STUDIO_RVC_URL", "http://rvc:8098").rstrip("/")
     STYLE_URL = _s("STUDIO_STYLE_URL", "http://music-train:8001").rstrip("/")
     TRAINING_DIR = Path(_s("STUDIO_TRAINING_DIR", "/training"))

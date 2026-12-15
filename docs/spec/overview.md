@@ -7,7 +7,7 @@ Story Studio is a single-GPU media studio. Everything below is **live**, unless 
 | Capability | What it makes | Engine | Ways in |
 |---|---|---|---|
 | **Video projects** | A film from pictures + a story: a *storyboard* of animated scenes, or a *single* ~15 s clip with generated sound | MiniMax H3 (`minimax-h3-i2v`, `minimax-h3-ref2v`) via WIS | MCP · web pages |
-| **Pictures** | Text-to-image and image-to-image (edit / combine up to 4 pictures) | FLUX.2 klein 9B via WIS | MCP |
+| **Pictures** | Text-to-image and image-to-image (edit / combine up to 4 pictures) | MiniMax H3-Image via WIS (since 2026-12-05) | MCP |
 | **Speech** | Text read aloud by 9 preset speakers, or a quick clone of a short voice clip; Burmese by 4 Burmese speakers or a clone; Hindi by 4 native Hindi speakers, the 9 presets (accented) or a clone | Qwen3-TTS (+ Whisper on the CPU for transcripts); VoxCPM2 for Burmese and native Hindi | MCP · web pages |
 | **Songs** | Full songs with vocals, plus cover / repaint / extract / add-a-layer / extend / accompany on an existing track | ACE-Step 1.5 XL | MCP · web pages |
 | **Personal voices** | A person's own trained voice (layers 1–2) and singing style (layer 3), used to re-sing songs, sing new ones and speak | RVC v2 + ACE-Step LoKr | MCP · **REST `/v1`** · web pages |
@@ -266,7 +266,7 @@ their Settings choice) and cut on the CPU.
 
 - **`generate_image(prompt)`** draws from the prompt alone. Pass `orientation` (square 1024², portrait
   864×1536, landscape 1536×864) or an explicit `width`/`height`.
-- **`model`** (added 2026-11-22): `flux-2-klein-9b` (default), `qwen-image-2.1-turbo` (~10 s) or
+- **`model`** (added 2026-11-22): `minimax-h3-image` (default since 2026-12-05; was `flux-2-klein-9b`), `nemotron-image`, `qwen-image-2.1-turbo` (~10 s) or
   `qwen-image-2.1` (base, 25 steps, ~15-46 s). Qwen-Image-2.1 is one 7B model that draws and edits and is
   notably good at lettering. Its weights are under the Qwen research licence; check it before any
   commercial use.
