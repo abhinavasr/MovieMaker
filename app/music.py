@@ -13,6 +13,7 @@ What a person can ask for (`task`):
 - extend    -- make a track longer: a repaint whose window runs past its end.
 - accompany -- build the named instruments around a single track (upstream
                "complete"; it never changes the length).
+- my_voice  -- the person's own singing, gently tuned, with a band (app/sing.py).
 
 describe/custom/cover/repaint/extend run on XL turbo (8 steps, the fast
 high-quality model); extract/add_layer/accompany exist only on XL base, which
@@ -45,7 +46,7 @@ from pathlib import Path
 import httpx
 from fastapi import HTTPException
 
-from app import auth, db, gpuqueue, service
+from app import auth, db, gpuqueue, service, sing
 from app.config import cfg
 
 log = __import__("logging").getLogger("studio.music")
@@ -60,8 +61,10 @@ TASKS = {
     "add_layer": "Add a new instrument layer",
     "extend": "Make a track longer",
     "accompany": "Build a band around a single track",
+    "my_voice": "Your own voice, tuned, with a band",
 }
-SOURCE_TASKS = {"cover", "repaint", "extract", "add_layer", "extend", "accompany"}
+SOURCE_TASKS = {"cover", "repaint", "extract", "add_layer", "extend", "accompany",
+                "my_voice"}
 BASE_TASKS = {"extract": "extract", "add_layer": "lego", "accompany": "complete"}
 # Sources whose words matter; for these an upload with no lyrics is transcribed.
 SUNG_TASKS = {"cover", "repaint", "extend"}
@@ -129,8 +132,11 @@ def source_meta(user: auth.User, music_id: str | None) -> dict:
     return meta(owned(user, music_id))
 
 
-def source_from_music(user: auth.User, music_id: str) -> bytes:
+def source_from_music(user: auth.User, music_id: str, task: str | None = None) -> bytes:
     row = owned(user, music_id)
+    recording = sing.folder(row) / "original.flac"
+    if task == sing.TASK and recording.exists():
+        return recording.read_bytes()          # another band for the same recording
     if row["status"] != "succeeded" or not row["path"] or not Path(row["path"]).exists():
         raise HTTPException(400, f"song {row['id']} is not finished ({row['status']})")
     return Path(row["path"]).read_bytes()
@@ -209,7 +215,8 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
                  track: str = "", instruments: list[str] | None = None,
                  add_seconds=None, title: str = "", source: bytes | None = None,
                  source_music_id: str | None = None,
-                 reference: bytes | None = None, model: str | None = None) -> str:
+                 reference: bytes | None = None, model: str | None = None,
+                 tuning: str | None = None, band_style: str | None = None) -> str:
     task = (task or "custom").strip()
     model = model_name(model)
     if task not in TASKS:
@@ -225,6 +232,8 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
                                  "Hindi with soft piano\"")
     if task == "custom" and not (style or lyrics or instrumental):
         raise HTTPException(400, "give a style, lyrics, or both (or ask for an instrumental)")
+    if task == sing.TASK and source is None:
+        raise HTTPException(400, "record yourself singing, or give a recording of it (source_*)")
     if task in SOURCE_TASKS and source is None:
         raise HTTPException(400, f"{task} works on an existing track — give a source song")
     if task not in SOURCE_TASKS and source is not None:
@@ -247,7 +256,10 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
                                  "\"warm legato strings following the chords\"")
     if task == "accompany" and not style:
         raise HTTPException(400, "describe the arrangement you want around the track")
-    instruments = [i for i in (instruments or []) if i]
+    instruments, band = [i for i in (instruments or []) if i], []
+    if task == sing.TASK:
+        band, tuning, band_style = sing.check(instruments, tuning, band_style)
+        instruments = []
     if any(i not in TRACKS for i in instruments):
         raise HTTPException(400, f"instruments must be from: {', '.join(TRACKS)}")
     if task == "accompany" and not instruments:
@@ -280,6 +292,9 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
     ref_wav = await _to_wav(reference, "reference track", 60) if reference is not None else None
 
     src_seconds = _wav_seconds(src_wav) if src_wav is not None else None
+    if task == sing.TASK and not sing.MIN_S <= src_seconds <= sing.MAX_S + 0.5:
+        raise HTTPException(400, f"sing for {sing.MIN_S} seconds to {sing.MAX_S // 60} minutes; "
+                                 f"this recording is {src_seconds:.0f} s")
     if task == "repaint" and end > src_seconds + 0.5:
         raise HTTPException(400, f"the track is only {src_seconds:.0f} s long; to add to its "
                                  "end, use extend")
@@ -309,6 +324,8 @@ async def create(user: auth.User, *, task: str = "custom", description: str = ""
               "src_seconds": src_seconds, "src_style": src_style, "src_lyrics": src_lyrics,
               "has_source": src_wav is not None, "has_reference": ref_wav is not None,
               "lyrics_by": lyrics_by, "model": model}
+    if task == sing.TASK:
+        params.update(band=band, tuning=tuning, band_style=band_style)
     title = (title or "").strip()[:120] or (description or style or lyrics.split("\n")[0]
                                            or TASKS[task])[:80]
     db.run("INSERT INTO music (id,user_id,task,title,params,status,message,created_at,"
@@ -629,6 +646,9 @@ async def run(row) -> None:
     if task == "extract" and p.get("track") == INSTRUMENTAL:
         await _run_instrumental(row, p)
         return
+    if task == sing.TASK:
+        await sing.run(row, p)
+        return
     files = {}
     if p.get("has_source"):
         files["src_audio"] = ("source.wav", _input_path(music_id, "src").read_bytes(),
@@ -781,6 +801,7 @@ def _remove(row) -> None:
         _input_path(row["id"], which).unlink(missing_ok=True)
     if row["path"]:
         Path(row["path"]).unlink(missing_ok=True)
+    shutil.rmtree(sing.folder(row), ignore_errors=True)
     db.run("DELETE FROM music WHERE id=?", (row["id"],))
 
 

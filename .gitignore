@@ -28,3 +28,4 @@ higgs-models/
 # ACE Music Flash: upstream source and release binary, fetched pinned at build time (see music-flash/README.md).
 music-flash/build/flash/
 music-flash/build/bin/
+band-models/

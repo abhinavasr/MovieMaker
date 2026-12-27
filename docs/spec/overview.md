@@ -368,6 +368,7 @@ For a person's own **trained** voice, use Part C (`speak_as_voice`), not a quick
 | `extract` | a `source_*` + `track` (vocals, drums, bass…) | Pulls out one stem | XL base |
 | `add_layer` | a `source_*` + `track` + `style` describing the new part (**required**) | Generates a new stem that fits | XL base |
 | `accompany` | a `source_*` + `instruments` + `style` (**required**) | Builds a band around a single part (e.g. an a-cappella vocal) | XL base |
+| `my_voice` | a `source_*` of the person singing [+ `band_style`, `style`, `band`, `tuning`] | Cleans and gently tunes **their own** voice (never replaced by a model's) and plays a whole band round it; three takes to choose from | DiffSynth-Music |
 
 - **Sources:** give exactly one of `source_music_id`, `source_speech_id`, `source_file`, `source_base64` or
   `source_url`; the same forms work for `reference_*`.

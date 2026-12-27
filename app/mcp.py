@@ -31,7 +31,8 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 
-from app import agentguide, auth, jobskills, db, gpuqueue, images, music, oauth, render, service, speech, voices
+from app import agentguide, auth, band, jobskills, db, gpuqueue, images, music, oauth, render, service, sing, speech, voices
+from app.instruments import INSTRUMENTS, MAX_PICKED
 from app.config import cfg
 
 log = logging.getLogger("studio.mcp")
@@ -1273,9 +1274,21 @@ def _music_view(row, base: str) -> dict:
             out["duration_s"] = row["duration_s"]
         m = music.meta(row)
         out.update({k: m[k] for k in ("lyrics", "style", "bpm", "key", "seed") if m.get(k)})
-        out["model_used"] = "flash" if m.get("engine") == "flash" else "ace-step"
+        out["model_used"] = m.get("engine") if m.get("engine") in ("flash", "diffsynth") else "ace-step"
         if m.get("note"):
             out["model_note"] = m["note"]
+        if m.get("band"):
+            out["band"] = [b["label"] for b in m["band"] if not b.get("muted")]
+            out["tuning"] = m.get("tuning")
+            if m.get("why"):
+                out["why_these_instruments"] = m["why"]
+        if m.get("takes"):
+            out["takes"] = [{"take": t["n"], "is_the_song": t["n"] == m["take"],
+                             "audio_url": f"{out['audio_url']}?take={t['n']}"} for t in m["takes"]]
+            out["tuning"] = m.get("tuning")
+            out["why_this_band"] = m.get("why")
+            out["to_choose"] = ("audio_url is the take in use. Give the person all the takes; they "
+                                f"keep one, change the levels or ask for more at {base}/music")
     elif row["status"] == "failed":
         out["error"] = row["error"] or "failed"
     else:
@@ -1293,7 +1306,7 @@ async def _audio_arg(user, args, prefix: str, limit: int) -> bytes | None:
         return None
     kind, value = given[0], args[f"{prefix}_{given[0]}"]
     if kind == "music_id":
-        return music.source_from_music(user, str(value))
+        return music.source_from_music(user, str(value), str(args.get("task") or ""))
     if kind == "speech_id":
         row = speech.owned(user, str(value))
         if row["status"] != "succeeded" or not row["path"]:
@@ -1329,7 +1342,9 @@ async def _generate_music(user, args, base):
         key=args.get("key") or "", time_signature=str(args.get("time_signature") or ""),
         seed=args.get("seed"), strength=args.get("strength"), start=args.get("start"),
         end=args.get("end"), track=args.get("track") or "",
-        instruments=args.get("instruments") or [], add_seconds=args.get("add_seconds"),
+        instruments=(args.get("band") if args.get("task") == sing.TASK
+                     else args.get("instruments")) or [],
+        tuning=args.get("tuning"), band_style=args.get("band_style"), add_seconds=args.get("add_seconds"),
         title=args.get("title") or "", source=source,
         source_music_id=args.get("source_music_id") or None, reference=reference,
         model=args.get("model"))
@@ -2348,6 +2363,12 @@ TOOLS = [
           "`lyrics` are sung in the new part.\n"
           "- accompany: build `instruments` around a single track (e.g. a band under an "
           "a-cappella vocal); `style` describes the arrangement (required).\n"
+          "- my_voice: the person SINGS in source_* (no music needed, 8 s to 5 min); their own "
+          "voice is cleaned and gently tuned (`tuning`), never replaced, and a whole band is "
+          "played round it, three takes to choose from. `band_style` auto, indian or filmi; "
+          "`band` and `style` (mood, instruments wanted or not wanted) are requests; give `bpm` only "
+          "if they sang to a known beat. Takes 2-4 "
+          "minutes; get_music returns every take's link.\n"
           "For an uploaded source with no `lyrics`, the words are transcribed from it.\n"
           "`model`: ace-step (default) or flash = ACE Music V1 Flash, faster and strong on "
           "English songs and instrumentals; new songs (describe/custom) only, and it cannot sing "
@@ -2394,14 +2415,22 @@ TOOLS = [
                                     "... = only that instrument."},
            "instruments": {"type": "array", "items": {"type": "string", "enum": music.TRACKS},
                            "description": "accompany: instruments to build around the track."},
+           "band": {"type": "array", "maxItems": MAX_PICKED,
+                    "items": {"type": "string", "enum": list(INSTRUMENTS)},
+                    "description": "my_voice: instruments to ask the band for; omit for auto."},
+           "band_style": {"type": "string", "enum": list(band.STYLES),
+                          "description": "my_voice: auto (default), indian = harmonium, tabla, "
+                                         "bansuri; filmi = piano, guitar, strings, bansuri."},
+           "tuning": {"type": "string", "enum": list(sing.TUNING),
+                      "description": "my_voice: how much to correct the pitch (default natural)."},
            "title": {"type": "string", "description": "Optional name for the song."},
-           "source_music_id": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany: an earlier song from generate_music."},
-           "source_speech_id": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany: a clip from generate_speech."},
-           "source_file": {"type": "object", "description": "source track for cover/repaint/extract/add_layer/extend/accompany: an audio file in this conversation.",
+           "source_music_id": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: an earlier song from generate_music."},
+           "source_speech_id": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: a clip from generate_speech."},
+           "source_file": {"type": "object", "description": "source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: an audio file in this conversation.",
                     "properties": {"download_url": {"type": "string"}, "file_id": {"type": "string"}},
                     "required": ["download_url", "file_id"]},
-           "source_base64": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany: audio bytes, base64."},
-           "source_url": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany: a public http(s) link to audio."},
+           "source_base64": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: audio bytes, base64."},
+           "source_url": {"type": "string", "description": "source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: a public http(s) link to audio."},
            "reference_music_id": {"type": "string", "description": "Style reference (custom/describe): an earlier song from generate_music."},
            "reference_speech_id": {"type": "string", "description": "Style reference (custom/describe): a clip from generate_speech."},
            "reference_file": {"type": "object", "description": "Style reference (custom/describe): an audio file in this conversation.",

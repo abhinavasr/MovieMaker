@@ -4,11 +4,12 @@
 {% set au = "music" %}{% include "_audiotabs.html" %}
 <h1>Music</h1>
 <p class="muted">Songs with real vocals and lyrics, made with ACE-Step 1.5 (or ACE Music V1 Flash, if you choose it) on this studio’s GPU.
-  Describe a song, write your own lyrics, or start from a track you already have. Up to
+  Sing it yourself and get a band, describe a song, write your own lyrics, or start from a track you already have. Up to
   {{ per_hour }} songs an hour.</p>
 
 <section class="card">
   <div class="tabs" role="tablist">
+    <button type="button" role="tab" data-tab="sing">🎤 Sing it yourself</button>
     <button type="button" role="tab" data-tab="describe" class="on">Describe it</button>
     <button type="button" role="tab" data-tab="custom">Write lyrics</button>
     <button type="button" role="tab" data-tab="audio">From a track</button>
@@ -16,6 +17,45 @@
 
   <form id="music-form" class="stack" enctype="multipart/form-data">
     <input type="hidden" name="task" value="describe">
+
+    <!-- Sing: the person's own voice, tuned, with a band (app/sing.py) -->
+    <div class="panel stack" data-panel="sing" hidden>
+      <p class="hint">Sing with no music playing. Your own voice is cleaned and gently tuned, and a band is built around it. It is never swapped for an AI voice.</p>
+      <div class="sing-step"><strong>1. Your singing</strong>
+        <div class="sing-rec">
+          <button type="button" class="btn" id="sing-rec">● Record</button>
+          <span class="hint" id="sing-time" hidden></span>
+          <span class="hint">or</span>
+          <input type="file" name="source_file" id="sing-file" accept="audio/*,video/*" aria-label="Upload a recording">
+        </div>
+        <label id="sing-again-row" hidden>Or use an earlier recording
+          <select name="source_music_id" id="sing-pick"><option value="">New recording</option></select>
+        </label>
+        <audio id="sing-preview" controls hidden></audio>
+        <p class="hint" id="sing-hint">{{ sing_min_s }} seconds to {{ sing_max_s // 60 }} minutes. A quiet room and the phone about a hand away sound best.</p>
+      </div>
+      <fieldset class="sing-step"><legend><strong>2. How much to tune your voice</strong></legend>
+        <div class="chips">
+          {% for k in ["natural", "light", "strong", "off"] %}
+          <label class="chip pick"><input type="radio" name="tuning" value="{{ k }}" {% if k == 'natural' %}checked{% endif %}>{{ tunings[k] }}</label>
+          {% endfor %}
+        </div>
+      </fieldset>
+      <fieldset class="sing-step"><legend><strong>3. The band</strong></legend>
+        <div class="chips">
+          {% for k, label in band_styles.items() %}
+          <label class="chip pick"><input type="radio" name="band_style" value="{{ k }}" {% if k == 'auto' %}checked{% endif %}>{{ label }}</label>
+          {% endfor %}
+        </div>
+        <label>Anything you would like <span class="hint">Optional. The mood, and any instruments you want or do not want.</span>
+          <input name="style" maxlength="{{ max_prompt }}" placeholder="slow and romantic, with sitar, no drums"></label>
+        <label>Tempo <span class="hint">Optional. Beats per minute, if you sang to a beat and know it. Without it, the band follows your timing.</span>
+          <input type="number" name="bpm" min="30" max="300" placeholder="follow me"></label>
+        <p class="hint">The band plays together in one go, so an instrument you name is a request: listen, and ask for more takes if it is missing.</p>
+      </fieldset>
+      <label>Title <input name="title" maxlength="120" placeholder="optional"></label>
+      <p class="hint">Takes about 2 to 4 minutes once it starts. You get three takes of the band to choose from, and can change how loud it is.</p>
+    </div>
 
     <!-- Describe: one sentence, the composer model writes everything -->
     <div class="panel stack" data-panel="describe">
@@ -171,7 +211,7 @@
       <p class="hint">The first minute is used to steer the timbre and production — it is not copied. Use music you have the rights to.</p>
     </details>
 
-    <details class="more">
+    <details class="more" id="advanced-box">
       <summary>Advanced</summary>
       <div class="grid3">
         <label>Language of the vocals
@@ -226,7 +266,7 @@ let tab = 'describe';
 // a style typed on one tab never leaks into another tab's request.
 function syncPanels() {
   const audioTask = form.querySelector('[name=audio_task]:checked').value;
-  form.task.value = tab === 'audio' ? audioTask : tab;
+  form.task.value = tab === 'audio' ? audioTask : tab === 'sing' ? 'my_voice' : tab;
   document.querySelectorAll('.tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   document.querySelectorAll('[data-panel]').forEach(p => {
     const on = p.dataset.panel === tab;
@@ -241,17 +281,81 @@ function syncPanels() {
   form.querySelectorAll('[name=audio_task]').forEach(el => el.disabled = tab !== 'audio');
   document.getElementById('source-upload').hidden = !!document.getElementById('source-pick').value;
   const ref = document.getElementById('reference-box');
-  ref.hidden = tab === 'audio';
-  ref.querySelectorAll('input, select').forEach(el => el.disabled = tab === 'audio');
+  ref.hidden = tab === 'audio' || tab === 'sing';
+  ref.querySelectorAll('input, select').forEach(el => el.disabled = ref.hidden);
+  const adv = document.getElementById('advanced-box');
+  adv.hidden = tab === 'sing';
+  adv.querySelectorAll('input, select').forEach(el => el.disabled = adv.hidden);
+  syncChips();
   const lyr = document.getElementById('lyrics');
   if (tab === 'custom') lyr.disabled = document.getElementById('instrumental').checked;
   // Flash only makes new songs (2026-12-13); a track edit always runs on ACE-Step.
   const modelRow = document.getElementById('model-row');
-  modelRow.hidden = tab === 'audio';
-  document.getElementById('model-pick').disabled = tab === 'audio';
+  modelRow.hidden = tab === 'audio' || tab === 'sing';
+  document.getElementById('model-pick').disabled = modelRow.hidden;
 }
 document.querySelectorAll('.tabs [data-tab]').forEach(b => b.addEventListener('click', () => {
   tab = b.dataset.tab; syncPanels(); }));
+
+// --- Sing it yourself -------------------------------------------------------
+const SING_MIN = {{ sing_min_s }}, SING_MAX = {{ sing_max_s }};
+const singFile = document.getElementById('sing-file'), singPick = document.getElementById('sing-pick');
+const singHint = document.getElementById('sing-hint'), singPreview = document.getElementById('sing-preview');
+const syncChips = () => document.querySelectorAll('.chip.pick').forEach(c =>
+  c.classList.toggle('on', c.querySelector('input').checked));
+
+let singRec = null, singTimer = null;
+const singBtn = document.getElementById('sing-rec'), singTime = document.getElementById('sing-time');
+if (!navigator.mediaDevices || !window.MediaRecorder) {
+  singBtn.disabled = true; singHint.textContent = 'This browser cannot record here. Upload a recording instead.';
+}
+singBtn.addEventListener('click', async () => {
+  if (singRec && singRec.state === 'recording') { singRec.stop(); return; }
+  let stream;
+  try {
+    // The browser's voice-call clean-up garbles singing, so all of it is off.
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) { singHint.innerHTML = '<span class="error">The microphone is not available. Allow it in the browser, or upload a recording.</span>'; return; }
+  const chunks = [], started = Date.now();
+  singRec = new MediaRecorder(stream, { audioBitsPerSecond: 192000 });
+  singRec.ondataavailable = ev => ev.data.size && chunks.push(ev.data);
+  singRec.onstop = () => {
+    clearInterval(singTimer); stream.getTracks().forEach(t => t.stop());
+    singBtn.textContent = '● Record again'; singBtn.classList.remove('recording');
+    const type = singRec.mimeType || 'audio/webm';
+    const ext = type.includes('mp4') ? 'm4a' : type.includes('ogg') ? 'ogg' : 'webm';
+    const dt = new DataTransfer(); dt.items.add(new File([new Blob(chunks, { type })], `singing.${ext}`, { type }));
+    singFile.files = dt.files; singFile.dispatchEvent(new Event('change', { bubbles: true }));
+    const s = (Date.now() - started) / 1000;
+    singHint.textContent = s < SING_MIN ? `That was ${Math.round(s)} seconds. Sing for at least ${SING_MIN}.` : 'Listen back, then press Create song. Or record again.';
+  };
+  singRec.start(250);
+  singBtn.textContent = '■ Stop'; singBtn.classList.add('recording'); singTime.hidden = false;
+  const tick = () => { const s = Math.floor((Date.now() - started) / 1000);
+    singTime.textContent = `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+    if (s >= SING_MAX && singRec.state === 'recording') singRec.stop(); };
+  tick(); singTimer = setInterval(tick, 250);
+});
+singFile.addEventListener('change', () => {
+  const f = singFile.files[0];
+  if (singPreview.src) URL.revokeObjectURL(singPreview.src);
+  if (f) form.querySelector('.formbar .error').textContent = '';
+  singPreview.hidden = !f; if (f) { singPreview.src = URL.createObjectURL(f); singPick.value = ''; }
+});
+singPick.addEventListener('change', () => { if (singPick.value) {
+  singFile.value = ''; singPreview.hidden = false; singPreview.src = `/music/${singPick.value}/part/original`; }
+  else singPreview.hidden = true; });
+// Before media.js's own submit handler: nothing to send yet.
+form.addEventListener('submit', ev => {
+  if (tab !== 'sing') return;
+  if (singRec && singRec.state === 'recording') singRec.stop();
+  if (!singFile.files[0] && !singPick.value) {
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    form.querySelector('.formbar .error').textContent = 'Record yourself or choose a file first.';
+  }
+});
+{ const t = new URLSearchParams(location.search).get('tab');
+  if (t && document.querySelector(`.tabs [data-tab="${CSS.escape(t)}"]`)) tab = t; }
 { const want = new URLSearchParams(location.search).get('model');
   if (want && [...document.getElementById('model-pick').options].some(o => o.value === want))
     document.getElementById('model-pick').value = want; }
@@ -272,7 +376,7 @@ document.getElementById('track-lyrics-btn').addEventListener('click', async () =
   const state = document.getElementById('track-lyrics-state');
   const fd = new FormData();
   const pick = document.getElementById('source-pick').value;
-  const file = form.source_file.files[0];
+  const file = document.querySelector('#source-upload input').files[0];
   if (file && !pick) fd.append('source_file', file); else if (pick) fd.append('source_music_id', pick);
   else { state.textContent = 'Choose a track first.'; return; }
   state.textContent = file && !pick ? 'Listening to the track… (about a minute)' : 'Fetching…';
@@ -294,6 +398,11 @@ function fillPickers() {
       `<option value="${s.id}">${esc(s.title)}${s.duration_s ? ' (' + Math.round(s.duration_s) + ' s)' : ''}</option>`).join('');
     sel.value = keep;
   }
+  const sung = done.filter(s => s.task === 'my_voice'), was = singPick.value;
+  singPick.innerHTML = '<option value="">New recording</option>' + sung.map(s =>
+    `<option value="${s.id}">${esc(s.title)} (${esc(s.created)})</option>`).join('');
+  singPick.value = was;
+  document.getElementById('sing-again-row').hidden = !sung.length;
   syncPanels();
 }
 
@@ -305,8 +414,77 @@ function meta(it) {
     (it.deletes ? ` · <span class="${it.deletes.days_left < 14 ? 'expiring' : ''}">deleted on ${esc(it.deletes.deleted_on)}</span>` : '');
 }
 
+// Levels a person has moved but not applied yet, and which mixers are open: kept across refreshes.
+const mixState = new Map();
+const mixOf = it => { if (!mixState.has(it.id)) mixState.set(it.id, { open: false, set: {} }); return mixState.get(it.id); };
+function mixer(it) {
+  const r = it.result || {};
+  if (it.task !== 'my_voice' || !(r.band || r.takes)) return '';
+  const st = mixOf(it), ready = it.status === 'succeeded';
+  const row = (key, label, db, muted) => {
+    const now = key in st.set ? st.set[key] : { db, muted };
+    return `<div class="mixrow"><span>${esc(label)}</span>
+      <input type="range" min="-18" max="12" step="1" value="${now.db}" data-level="${key}" aria-label="${esc(label)} volume" ${now.muted ? 'disabled' : ''}>
+      <output>${now.db > 0 ? '+' : ''}${now.db} dB</output>
+      ${muted === null ? '<span></span>' : `<label class="switch"><input type="checkbox" data-mute="${key}" ${now.muted ? '' : 'checked'}> On</label>`}</div>`;
+  };
+  const cents = r.off_by_cents == null ? '' : `Your notes were off by ${Math.round(r.off_by_cents)} cents on average (100 is a semitone).`;
+  const takes = !r.takes ? '' : `<div class="takes"><strong>Takes of the band</strong>
+      <span class="hint">Same words, played differently. Keep the one you like.</span>
+      ${r.takes.map(t => `<div class="take ${t.n === r.take ? 'on' : ''}"><span>Take ${t.n}</span>
+        <audio controls preload="none" src="/music/${it.id}/part/take${t.n}?v=${r.mix}" aria-label="Take ${t.n}"></audio>
+        ${t.n === r.take ? '<span class="hint">✓ Your song</span>' : `<button type="button" class="btn tiny" data-take="${t.n}" data-id="${it.id}" ${ready ? '' : 'disabled'}>Use this one</button>`}</div>`).join('')}
+      <div class="actions"><button type="button" class="btn tiny" data-more="${it.id}" ${ready ? '' : 'disabled'}>Make 3 more</button><span class="hint" data-takenote></span></div></div>`;
+  return `${r.why ? `<div class="meta">✨ ${esc(r.why)}</div>` : ''}${takes}
+    <details data-mixer="${it.id}" ${st.open ? 'open' : ''}><summary>Mix, and hear your voice before and after</summary>
+      <div class="mixer">${row('voice', '🎤 Your voice', r.voice_db || 0, null)}
+      ${r.takes ? row('band', '🎶 The band', r.band_db || 0, null) : r.band.map(b => row(b.key, b.label, b.db, b.muted)).join('')}
+      <div class="actions"><button type="button" class="btn tiny primary" data-applymix="${it.id}" ${ready ? '' : 'disabled'}>Apply mix</button><span class="hint" data-mixnote></span></div>
+      <p class="hint">${cents}</p>
+      <div class="ba"><label>As you sang it<audio controls preload="none" src="/music/${it.id}/part/original"></audio></label>
+      <label>Cleaned and tuned<audio controls preload="none" src="/music/${it.id}/part/voice"></audio></label></div></div></details>`;
+}
+
 const list = document.getElementById('music-list');
-mediaPage({
+list.addEventListener('toggle', ev => { const d = ev.target.closest('[data-mixer]');
+  if (d && songs.has(d.dataset.mixer)) mixOf(songs.get(d.dataset.mixer)).open = d.open; }, true);
+function noteLevel(el) {
+  const box = el.closest('[data-mixer]'), key = el.dataset.level || el.dataset.mute;
+  const slider = box.querySelector(`[data-level="${key}"]`), mute = box.querySelector(`[data-mute="${key}"]`);
+  const v = { db: +slider.value, muted: !!mute && !mute.checked };
+  slider.disabled = v.muted;
+  slider.parentElement.querySelector('output').textContent = `${v.db > 0 ? '+' : ''}${v.db} dB`;
+  mixState.get(box.dataset.mixer).set[key] = v;
+}
+list.addEventListener('input', ev => { if (ev.target.matches('[data-level],[data-mute]')) noteLevel(ev.target); });
+list.addEventListener('click', async ev => {
+  const b = ev.target.closest('[data-applymix]'); if (!b) return;
+  const id = b.dataset.applymix, st = mixState.get(id), note = b.parentElement.querySelector('[data-mixnote]');
+  const body = { levels: {} };
+  for (const [k, v] of Object.entries(st.set)) { if (k === 'voice') body.voice_db = v.db; else if (k === 'band') body.band_db = v.db; else body.levels[k] = v.muted ? null : v.db; }
+  b.disabled = true; note.textContent = 'Mixing…';
+  try {
+    const r = await fetch(`/api/music/${id}/mix`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify(body) });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) { note.textContent = out.error || 'Could not mix it. Try again.'; return; }
+    st.set = {}; page.refresh();
+  } catch (e) { note.textContent = 'Could not reach the studio. Check your connection.'; }
+  finally { b.disabled = false; }
+});
+list.addEventListener('click', async ev => {
+  const b = ev.target.closest('[data-take],[data-more]'); if (!b) return;
+  const id = b.dataset.more || b.dataset.id, note = b.closest('.takes').querySelector('[data-takenote]');
+  b.disabled = true; note.textContent = b.dataset.more ? 'Asking for more…' : 'Changing…';
+  try {
+    const r = await fetch(`/api/music/${id}/${b.dataset.more ? 'more' : 'mix'}`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' }, body: JSON.stringify({ take: +b.dataset.take || undefined }) });
+    const out = await r.json().catch(() => ({}));
+    if (r.ok) { page.refresh(); return; }
+    note.textContent = out.error || 'That did not work. Try again.';
+  } catch (e) { note.textContent = 'Could not reach the studio. Check your connection.'; }
+  b.disabled = false;
+});
+const page = mediaPage({
   kind: 'music', form, list, projects,
   render: it => {
     songs.set(it.id, it);
@@ -321,13 +499,15 @@ mediaPage({
       <div class="meta">${meta(it)}</div>
       ${r.note ? `<div class="meta">${esc(r.note)}</div>` : ''}
       ${statusLine(it)}
-      ${it.audio ? `<audio controls preload="none" src="${it.audio}"></audio>` : ''}
+      ${it.audio ? `<audio controls preload="none" src="${it.audio}${r.mix ? '?v=' + r.mix : ''}"></audio>` : ''}
+      ${mixer(it)}
       ${r.lyrics && r.lyrics !== '[Instrumental]' ? `<details><summary>Lyrics</summary><pre>${esc(r.lyrics)}</pre></details>` : ''}
       ${r.style ? `<details><summary>Style it was made in</summary><pre>${esc(r.style)}</pre></details>` : ''}
       <div class="actions">
         ${it.audio ? `<a class="btn tiny" href="${it.audio}?download=1">Download</a>
           ${window.BATIYAO_ON ? `<button class="btn tiny" type="button" data-bt-share="music:${it.id}">Share</button>` : ''}
-          <button class="btn tiny" data-edit="${it.id}" title="Open the lyrics and style in the editor">Edit &amp; regenerate</button>
+          ${it.task === 'my_voice' ? `<button class="btn tiny" data-again="${it.id}" title="Same recording, another band or tuning">Try another band</button>` : `
+          <button class="btn tiny" data-edit="${it.id}" title="Open the lyrics and style in the editor">Edit &amp; regenerate</button>`}
           <button class="btn tiny" data-remix="${it.id}" title="Cover, repaint, extract stems…">Remix</button>
           <button class="btn tiny" data-ref="${it.id}" title="Use as a sound reference for a new song">Use its sound</button>` : ''}
         ${projectPicker('music', it, projects)}
@@ -338,9 +518,9 @@ mediaPage({
 });
 
 list.addEventListener('click', ev => {
-  const b = ev.target.closest('[data-edit],[data-remix],[data-ref]');
+  const b = ev.target.closest('[data-edit],[data-remix],[data-ref],[data-again]');
   if (!b) return;
-  const it = songs.get(b.dataset.edit || b.dataset.remix || b.dataset.ref);
+  const it = songs.get(b.dataset.edit || b.dataset.remix || b.dataset.ref || b.dataset.again);
   if (b.dataset.edit) {
     tab = 'custom'; syncPanels();
     const r = it.result || {};
@@ -348,6 +528,14 @@ list.addEventListener('click', ev => {
     document.getElementById('style').value = r.style || it.params.style || '';
     document.getElementById('instrumental').checked = !!it.params.instrumental;
     ['lyrics', 'style'].forEach(id => document.getElementById(id).dispatchEvent(new Event('input')));
+  } else if (b.dataset.again) {
+    tab = 'sing'; syncPanels();
+    singPick.value = it.id; singPick.dispatchEvent(new Event('change'));
+    const r = it.result || {};
+    const st = form.querySelector(`[name=band_style][value="${it.params.band_style || 'auto'}"]`); if (st) st.checked = true;
+    form.querySelector('[data-panel=sing] [name=style]').value = it.params.style || '';
+    form.querySelector('[data-panel=sing] [name=bpm]').value = it.params.bpm || '';
+    const t = form.querySelector(`[name=tuning][value="${r.tuning}"]`); if (t) t.checked = true;
   } else if (b.dataset.remix) {
     tab = 'audio'; document.getElementById('source-pick').value = it.id;
   } else {

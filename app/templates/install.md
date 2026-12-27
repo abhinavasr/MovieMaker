@@ -108,7 +108,11 @@ one sentence and writes the lyrics itself; `task: custom` takes your `lyrics` (w
 [Chorus] tags on their own lines) and a `style`, or `instrumental: true`, plus an optional
 `reference_*` track for the sound. `cover`, `repaint`, `extract`, `add_layer` and `extend`
 work on a `source_*` track (an earlier `music_id`, a file, or a URL). Poll `get_music`; it
-returns the audio link and the final lyrics. `add_file` with `music_id` makes it a soundtrack.
+returns the audio link and the final lyrics. `task: my_voice` is for the person's OWN singing: a
+`source_*` recording of them with no music (8 s to 5 min) comes back in their real voice, gently
+tuned (`tuning`: light, natural, strong, off), with a band around it, in three takes: give the person
+all three links. `band_style` is auto, indian or filmi; `style` says the mood and the instruments they want.
+`add_file` with `music_id` makes it a soundtrack.
 
 **Keep your own copies:** everything made or uploaded is deleted 90 days after it last changed;
 each result carries `deleted_on`. Download what you want to keep. Trained voices and voice profiles

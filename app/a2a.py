@@ -78,6 +78,7 @@ IMAGE_S = {"minimax-h3-image": 58, "nemotron-image": 42, "qwen-image-2.1-turbo":
 SPEECH_LOAD_S, CHARS_PER_S = 10, 15            # TTS ~1 s per spoken second; ~15 characters a s
 SONG_S = 120                                   # default song length (lyricist._lines_for)
 SONG_RATE = {"ace-step": 0.7, "flash": 0.3}    # ACE 42 s per 60 s song, Flash 18 s
+BAND_RATE = 0.3                                # DiffSynth: 15 s a take for a 50 s song
 LYRICS_S, SOURCE_S, SEPARATE_S = 30, 180, 30   # qwen4 lyrics; an unknown source track; UVR
 VIDEO_S_PER_S, FIRST_FRAME_S, RESTYLE_S = 26, 60, 360   # H3 i2v ~2m15 per 5.2 s; restyle 10 s
 VOICE_JOB_S, OTHER_HEAVY_S = 150, 120
@@ -205,6 +206,8 @@ def step_gpu_seconds(tool: str, args: dict) -> float:
         if task in ("describe", "custom"):
             return (LYRICS_S if task == "describe" else 0) + \
                 rate * _num(a.get("duration"), SONG_S)
+        if task == "my_voice":            # clean + tune, qwen4, then three takes of the band
+            return SEPARATE_S + LYRICS_S + 3 * BAND_RATE * SOURCE_S
         if task == "extract":
             return SEPARATE_S + rate * SOURCE_S
         return rate * (SOURCE_S + _num(a.get("add_seconds"), 0))

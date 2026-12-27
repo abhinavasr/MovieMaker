@@ -193,6 +193,17 @@ def _sep(src, work, model, seg):
     return separate_audio(src, work, model, seg)
 
 
+def _level(path) -> None:
+    """Bring a quiet recording up to a normal level, in place. 2026-12-26: on a phone recording
+    peaking around -15 dB the separator did not separate at all -- both outputs were the same
+    sound, the "vocal" just 12 dB down -- and at a normal level it worked (vocal -20, noise -37)."""
+    import soundfile as sf
+    y, sr = sf.read(str(path), always_2d=True)
+    peak = float(np.max(np.abs(y))) if len(y) else 0.0
+    if 0.001 < peak < 0.7:
+        sf.write(str(path), y * (0.89 / peak), sr, subtype="FLOAT")
+
+
 def op_clean(a: dict) -> dict:
     """One uploaded clip -> dry lead vocal in the voice's dataset, plus its analysis."""
     from ultimate_rvc.typing_extra import SegmentSize, SeparationModel
@@ -201,6 +212,7 @@ def op_clean(a: dict) -> dict:
     try:
         src = work / "in.wav"
         _ffmpeg(a["src"], src, sr=44100)
+        _level(src)
         raw = analyse(_load16(src))
         vocals, music = _sep(src, work, SeparationModel.UVR_MDX_NET_VOC_FT, SegmentSize.SEG_512)
         _reverb, dry = _sep(vocals, work, SeparationModel.REVERB_HQ_BY_FOXJOY, SegmentSize.SEG_256)
@@ -386,6 +398,7 @@ def op_resing(a: dict) -> dict:
     try:
         src = work / "song.wav"
         _ffmpeg(a["src"], src, sr=44100)
+        _level(src)
         vocals, music = _sep(src, work, SeparationModel.UVR_MDX_NET_VOC_FT, SegmentSize.SEG_512)
         backing, lead = _sep(vocals, work, SeparationModel.UVR_MDX_NET_KARA_2, SegmentSize.SEG_512)
         _rev, dry = _sep(lead, work, SeparationModel.REVERB_HQ_BY_FOXJOY, SegmentSize.SEG_256)
@@ -448,6 +461,7 @@ def op_separate(a: dict) -> dict:
     try:
         src = work / "song.wav"
         _ffmpeg(a["src"], src, sr=44100)
+        _level(src)
         vocals, music = _sep(src, work, SeparationModel.UVR_MDX_NET_VOC_FT, SegmentSize.SEG_512)
         backing, lead = _sep(vocals, work, SeparationModel.UVR_MDX_NET_KARA_2, SegmentSize.SEG_512)
         for name, p in (("lead", lead), ("backing", backing), ("music", music)):
@@ -457,9 +471,359 @@ def op_separate(a: dict) -> dict:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _rms(y, floor=-45.0) -> float:
+    """RMS of the parts that sound (20 ms frames within `floor` dB of the loudest)."""
+    y = np.asarray(y, dtype=np.float64)
+    y = y if y.ndim == 1 else y.mean(axis=1)
+    n = len(y) // 960
+    if not n:
+        return 1e-9
+    e = np.mean(y[:n * 960].reshape(n, 960) ** 2, axis=1)
+    keep = e > e.max() * 10 ** (floor / 10)
+    return float(np.sqrt(e[keep].mean()) + 1e-9)
+
+
+def op_tune(a: dict) -> dict:
+    """A person's own singing -> the same take, cleaned and gently brought in tune (see tune.py).
+    voice.wav: 48 kHz mono, silence around the singing trimmed. The timbre is never converted."""
+    import librosa
+    import soundfile as sf
+    import tune
+    from ultimate_rvc.typing_extra import SegmentSize, SeparationModel
+    work = WORK / a["job"]
+    work.mkdir(parents=True, exist_ok=True)
+    out = Path(a["out_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    sr = 48000
+    try:
+        src = work / "in.wav"
+        _ffmpeg(a["src"], src, sr=44100)
+        _level(src)
+        vocals, music = _sep(src, work, SeparationModel.UVR_MDX_NET_VOC_FT, SegmentSize.SEG_512)
+        _reverb, dry = _sep(vocals, work, SeparationModel.REVERB_HQ_BY_FOXJOY, SegmentSize.SEG_256)
+        mono = lambda p: librosa.load(str(p), sr=sr, mono=True)[0]          # noqa: E731
+        voc, y, rest = mono(vocals), mono(dry), mono(music)
+        if 20 * math.log10(_rms(voc) / _rms(rest)) < -15:
+            raise RuntimeError("NOVOICE no clear singing voice was found in the recording")
+        if 20 * math.log10(_rms(y) / _rms(voc)) < -6:      # the de-reverb took the voice with it
+            y = voc
+        # keep 0.15 s before the first sound and 0.6 s after the last
+        n = len(y) // 480
+        e = 10 * np.log10(np.mean(y[:n * 480].reshape(n, 480) ** 2, axis=1) + 1e-12)
+        loud = np.where(e > np.percentile(e, 95) - 30)[0]
+        i0, i1 = max(0, int(loud[0]) - 15) * 480, min(n, int(loud[-1]) + 60) * 480
+        y = y[i0:i1]
+        f0 = _pitch(librosa.resample(y, orig_sr=sr, target_sr=16000).astype(np.float32))
+        p = tune.plan(f0, a.get("level", "natural"))
+        if p["notes"] < 5:
+            raise RuntimeError("NOVOICE there is too little singing in the recording to tune")
+        z = tune.psola(y, sr, f0, p["shift"])
+        z = z * (0.12 / _rms(z))                            # about -18 dB while singing
+        peak = float(np.abs(z).max())
+        if peak > 0.97:
+            z = np.tanh(z / 0.97) * 0.97 if peak < 2 else z * (0.97 / peak)
+        sf.write(str(out / "voice.wav"), z.astype(np.float32), sr)
+        m = tune.midi(f0)
+        on = p["shift"][:len(m)]
+        held = [{"a": n["a"], "b": n["b"], "c": round(n["c"] + float(np.mean(on[n["a"]:n["b"]])), 2)}
+                for n in tune.notes(m)]
+        if p["key"] and held:
+            p["key"] = _key_of(held)
+        bpm, steady = tune.tempo_of(librosa.resample(z, orig_sr=sr, target_sr=22050))
+        return {k: v for k, v in p.items() if k != "shift"} | {
+            "duration_s": round(len(z) / sr, 2), "bpm": bpm, "steady": steady, "held": held,
+            "had_music": bool(20 * math.log10(_rms(rest) / _rms(voc)) > -12),
+            "music_db": round(20 * math.log10(_rms(rest) / _rms(voc)), 1)}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# How well a chord tone sits with a sung note, by its distance in semitones above it.
+_SITS = np.array([1, -1, -.1, .5, .5, .4, -.5, .8, .4, .5, -.1, -1.])
+
+
+# Told apart from the instrument asked for, when judging which take sounds most like it.
+_OTHERS = ["tabla", "dholak", "sitar", "bansuri bamboo flute", "harmonium", "violin", "sarangi",
+           "shehnai", "santoor", "acoustic guitar", "electric guitar", "piano", "drum kit",
+           "bass guitar", "synthesizer", "a person singing"]
+
+
+def _hears(paths: list[str], name: str) -> list[dict]:
+    """CLAP: how much each take sounds like `name`, and what it sounds most like. CPU."""
+    import librosa
+    import torch
+    from transformers import ClapModel, ClapProcessor
+    where = Path(os.getenv("URVC_MODELS_DIR", "/models")) / "clap"
+    if not where.exists():
+        return [{} for _ in paths]
+    torch.set_num_threads(min(8, os.cpu_count() or 4))
+    model = ClapModel.from_pretrained(str(where)).eval()
+    proc = ClapProcessor.from_pretrained(str(where))
+    names = [name] + [o for o in _OTHERS if o != name]
+    out = []
+    for p in paths:
+        y = librosa.load(p, sr=48000, mono=True)[0]
+        y = y / (np.abs(y).max() + 1e-6) * 0.7
+        # at most four 10 s windows spread over the take
+        starts = np.unique(np.linspace(0, max(0, len(y) - 480000), 4).astype(int))
+        with torch.no_grad():
+            r = model(**proc(text=[f"the sound of {n}" for n in names],
+                             audio=[y[i:i + 480000] for i in starts], sampling_rate=48000,
+                             return_tensors="pt", padding=True))
+            sim = (r.logits_per_audio / model.logit_scale_a.exp()).mean(0).numpy()
+        out.append({"hears": round(float(sim[0]), 3), "rank": int((sim > sim[0]).sum()),
+                    "like": names[int(sim.argmax())]})
+    return out
+
+
+def op_fit(a: dict) -> dict:
+    """Score takes of one instrument layer against the sung notes (CPU). `fit` compares the take
+    with itself moved to the 11 wrong keys: > 0 is in key; `level_db` finds silent takes."""
+    import librosa
+    out = []
+    heard = _hears(a["takes"], a["hears"]) if a.get("hears") else [{} for _ in a["takes"]]
+    for path, h in zip(a["takes"], heard):
+        y = librosa.load(path, sr=22050, mono=True)[0]
+        S = np.abs(librosa.stft(y, n_fft=4096, hop_length=1024))
+        f = np.fft.rfftfreq(4096, 1 / 22050)
+        ok = (f > 90) & (f < 2000)
+        pc = np.round(69 + 12 * np.log2(f[ok] / 440)).astype(int) % 12
+        C = np.stack([S[ok][pc == k].sum(0) for k in range(12)])
+        C = C / (C.sum(0) + 1e-9)
+        sc, W = np.zeros(12), 0.0
+        lead = float(a.get("offset_s", 0))
+        for n in a["held"]:
+            i0 = int((n["a"] * 0.01 + lead) * 22050 / 1024)
+            i1 = int((n["b"] * 0.01 + lead) * 22050 / 1024) + 1
+            if i1 > C.shape[1]:
+                continue
+            c, w = C[:, i0:i1].mean(1), n["b"] - n["a"]
+            W += w
+            for j in range(12):
+                sc[j] += w * float(np.dot(np.roll(_SITS, int(round(n["c"])) + j), c))
+        sc /= max(W, 1.0)
+        intro = y[:int(lead * 22050)]
+        out.append({"fit": round(float((sc[0] - sc.mean()) / (sc.std() + 1e-9)), 2),
+                    "level_db": round(20 * math.log10(_rms(y)), 1),
+                    "intro_db": round(20 * math.log10(float(np.sqrt(np.mean(intro ** 2))) + 1e-9), 1)
+                    if len(intro) else None, **h})
+    return {"takes": out}
+
+
+def _drone_note(held: list[dict]) -> int:
+    """The Sa (pitch class) whose Sa + Pa drone sits best under the sung notes. The note the
+    singing comes to rest on, and the long ones, are the best hints of it."""
+    w = np.array([min(n["b"] - n["a"], 120) ** 1.5 for n in held])
+    pc = np.array([int(round(n["c"])) % 12 for n in held])
+    hist = np.bincount(pc, w, 12) / w.sum()
+    last = [p for p, n in zip(pc, held) if n["b"] - n["a"] >= 25][-1:]
+    best = []
+    for k in range(12):
+        rest = np.array([_SITS[(np.arange(12) - k) % 12], _SITS[(np.arange(12) - k - 7) % 12]])
+        best.append(float(hist @ (rest[0] + 0.5 * rest[1])) + 0.8 * float(hist[k])
+                    + (0.15 if last == [k] else 0))
+    return int(np.argmax(best))
+
+
+def _key_of(held: list[dict]) -> str:
+    """The key for the band: the note the singing rests on, minor or major by its sung third. A key
+    template alone called a song in D minor "A minor" (.688 against .692), and the band followed."""
+    import tune
+    sa, w = _drone_note(held), np.zeros(12)
+    for n in held:
+        w[int(round(n["c"])) % 12] += min(n["b"] - n["a"], 120) ** 1.5
+    low, high = w[(sa + 3) % 12], w[(sa + 4) % 12]
+    if max(low, high) < 0.02 * w.sum():                        # no third sung: ask the rest
+        low, high = w[(sa + 8) % 12] + w[(sa + 10) % 12], w[(sa + 9) % 12] + w[(sa + 11) % 12]
+    return f"{tune.NOTES[sa]} {'minor' if low > high else 'major'}"
+
+
+def op_listen(a: dict) -> dict:
+    """Key, tempo and length of a part that is not singing (a guitar, a whole track). CPU."""
+    import librosa
+    import tune
+    y = librosa.load(a["src"], sr=22050, mono=True)[0]
+    S = np.abs(librosa.stft(y, n_fft=4096, hop_length=1024)) ** 2
+    f = np.fft.rfftfreq(4096, 1 / 22050)
+    ok = (f > 80) & (f < 2000)
+    pc = np.round(69 + 12 * np.log2(f[ok] / 440)).astype(int) % 12
+    C = np.sqrt(np.stack([S[ok][pc == k].sum(0) for k in range(12)]))
+    tonic, mode = tune.key_of(C.sum(1) + 1e-9 * np.arange(12))
+    bpm, steady = tune.tempo_of(y)
+    return {"key": f"{tune.NOTES[tonic]} {mode}", "bpm": bpm, "steady": steady,
+            "duration_s": round(len(y) / 22050, 2)}
+
+
+def op_tanpura(a: dict) -> dict:
+    """A tanpura drone in the singer's own Sa, made by arithmetic (CPU). The music model does not
+    know the instrument (2026-12-26: it came out as a harmonium or a melody), and a drone that is
+    not exactly Sa and Pa spoils a song. Four strings, Pa sa sa Sa, plucked in turn; the jawari
+    buzz is the bright band of overtones that sweeps down through each ringing note."""
+    import soundfile as sf
+    sr, n = 48000, int(float(a["seconds"]) * 48000)
+    sa = _drone_note(a["held"])
+    low = 36 + sa if sa >= 1 else 48                       # C#2 .. C3
+    t = np.arange(int(7.0 * sr)) / sr
+
+    def pluck(note, cents):
+        f = 440 * 2 ** ((note + cents / 100 - 69) / 12)
+        y = np.zeros(len(t))
+        for h in range(1, min(40, int(9000 / f)) + 1):
+            centre = 3 + 20 * np.exp(-t / 1.3)              # where the buzz sits now
+            env = 0.35 / h + 0.5 * np.exp(-0.5 * ((h - centre) / 3.2) ** 2) / h ** 0.45
+            y += env * np.exp(-t * (0.42 + 0.018 * h)) * np.sin(
+                2 * np.pi * f * h * (1 + 0.00002 * h * h) * t + h * 1.7)
+        return y * np.minimum(1, t / 0.012) * np.minimum(1, (t[-1] - t) / 0.4)
+
+    out = np.zeros((n + len(t), 2))
+    strings = [(low + 7, 0.0), (low + 12, 1.2), (low + 12, -1.2), (low, 0.0)]
+    sound = [pluck(*s) for s in strings]
+    gaps, i, at = [1.05, 0.85, 0.85, 1.35], 0, 0.1
+    rng = np.random.default_rng(4)
+    while at * sr < n:
+        k = i % 4
+        p, g = int(at * sr), 0.9 + 0.15 * rng.random()
+        pan = (0.42, 0.55, 0.47, 0.5)[k]
+        out[p:p + len(t), 0] += g * (1 - pan) * sound[k]
+        out[p:p + len(t), 1] += g * pan * sound[k]
+        at += gaps[k] * (0.98 + 0.04 * rng.random())
+        i += 1
+    out = out[:n]
+    fade = min(n, int(1.5 * sr))
+    out[-fade:] *= np.linspace(1, 0, fade)[:, None]
+    dest = Path(a["out_dir"])
+    dest.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dest / "tanpura.wav"), (out / (np.abs(out).max() + 1e-9) * 0.6).astype(np.float32), sr)
+    import tune
+    return {"sa": tune.NOTES[sa]}
+
+
+def op_mix(a: dict) -> dict:
+    """The person's voice in front of its band (CPU). Levels are dB against a balanced default."""
+    import librosa
+    import soundfile as sf
+    from pedalboard import (Compressor, HighpassFilter, HighShelfFilter, PeakFilter,
+                            Pedalboard, Reverb)
+    if a.get("ride"):
+        return _mix_whole_band(a)
+    sr = 48000
+    lead = int(float(a.get("offset_s", 0)) * sr)
+
+    def load(p):
+        y, _ = librosa.load(p, sr=sr, mono=False)
+        return (np.stack([y, y]) if y.ndim == 1 else y[:2]).astype(np.float32)
+
+    v = load(a["voice"])
+    v = np.pad(v, ((0, 0), (lead, 0)))
+    stems = [load(s["path"]) for s in a["stems"]]
+    n = max([v.shape[1] + int(0.8 * sr)] + [s.shape[1] for s in stems])
+    fit = lambda y: np.pad(y, ((0, 0), (0, max(0, n - y.shape[1]))))[:, :n]     # noqa: E731
+    wet = float(a.get("reverb", 0.14))
+    if a.get("plain"):                                     # an instrument or a whole song: as given
+        voice = fit(v)
+    else:
+        voice = Pedalboard([HighpassFilter(80), Compressor(threshold_db=-20, ratio=2.5, attack_ms=8,
+                                                           release_ms=140),
+                            HighShelfFilter(7000, 1.5),
+                            Reverb(room_size=0.35, damping=0.6, wet_level=wet, dry_level=1 - wet / 2,
+                                   width=0.9)])(fit(v), sr)
+    voice *= 0.12 / _rms(voice.T) * 10 ** (float(a.get("voice_db", 0)) / 20)
+    band = np.zeros((2, n), np.float32)
+    quiet = lead                                           # where the first sound is
+    room = PeakFilter(2500, -2.5, 0.8)                     # leave the words some space
+    for s, y in zip(a["stems"], stems):
+        y = Pedalboard([HighpassFilter(45), room])(fit(y), sr)
+        on = np.where(np.abs(y[:, :lead]).max(axis=0) > 0.02 * np.abs(y).max())[0]
+        quiet = min(quiet, int(on[0]) if len(on) else lead)
+        band += y * (0.12 / _rms(y.T, -30) * 10 ** ((float(s["base_db"]) + float(s.get("db", 0))) / 20))
+    # The band does not always play an introduction: never start on dead air.
+    cut = max(0, quiet - int(0.25 * sr))
+    mix = (voice + band)[:, cut:]
+    n = mix.shape[1]
+    mix *= 0.16 / _rms(mix.T)
+    # Round off only the peaks (pedalboard's Limiter also turns everything up by several dB).
+    over = np.abs(mix) - 0.7
+    mix = np.where(over > 0, np.sign(mix) * (0.7 + 0.26 * np.tanh(over / 0.26)), mix)
+    k, j = int(0.02 * sr), int(0.7 * sr)
+    mix[:, :k] *= np.linspace(0, 1, k)
+    mix[:, -j:] *= np.linspace(1, 0, j) ** 1.5
+    out = Path(a["out_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out / "mix.wav"), np.clip(mix.T, -0.99, 0.99), sr)
+    _ffmpeg(out / "mix.wav", out / "mix.mp3", extra=("-b:a", "256k"))
+    (out / "mix.wav").unlink()
+    return {"duration_s": round(n / sr, 2)}
+
+
+def _mix_whole_band(a: dict) -> dict:
+    """The voice over a band that was played in one go (band/worker.py). The band leans back while
+    the singing is soft and fills the gaps between lines. This is the mix the owner chose in the
+    blind tests (2026-12-27). voice_db / the stems' db are against that balance."""
+    import librosa
+    import soundfile as sf
+    from pedalboard import (Compressor, HighpassFilter, HighShelfFilter, PeakFilter,
+                            Pedalboard, Reverb)
+    sr, hop = 48000, 480
+    lead = int(float(a.get("offset_s", 0)) * sr)
+    given = librosa.load(a["voice"], sr=sr, mono=False)[0]
+    given = np.pad(np.stack([given] * 2) if given.ndim == 1 else given[:2], ((0, 0), (lead, 0)))
+    dry = given.mean(axis=0)
+
+    def load(p):
+        y = librosa.load(p, sr=sr, mono=False)[0]
+        y = np.stack([y, y]) if y.ndim == 1 else y[:2]
+        left, right = [float(np.sqrt(np.mean(c ** 2))) + 1e-9 for c in y]
+        lean = 20 * math.log10(left / right)
+        if abs(lean) > 6:                                      # all in one ear: centre it
+            y = np.stack([y[0 if left > right else 1]] * 2)
+        elif abs(lean) > 1:
+            y = np.stack([y[0] * math.sqrt(right / left), y[1] * math.sqrt(left / right)])
+        return y.astype(np.float32)
+
+    stems = [load(s["path"]) for s in a["stems"]]
+    n = max([len(dry) + int(0.8 * sr)] + [s.shape[1] for s in stems])
+    fit = lambda y: np.pad(y, ((0, 0), (0, n - y.shape[1])))                    # noqa: E731
+    voice = Pedalboard([HighpassFilter(80), Compressor(-22, 2.5, 8, 140), PeakFilter(300, -1.5, 1),
+                        HighShelfFilter(8000, 1.5),
+                        Reverb(room_size=0.45, damping=0.6, wet_level=0.13, dry_level=0.93,
+                               width=0.9)])(fit(np.stack([dry, dry]).astype(np.float32)), sr) \
+        if not a.get("plain") else fit(given)                  # an instrument stays as they played it
+    voice *= 0.12 / _rms(voice.T) * 10 ** (float(a.get("voice_db", 0)) / 20)
+    # How loudly they sing, over about 3 s, and where they pause.
+    frames = np.array([np.sqrt(np.mean(dry[i:i + hop] ** 2)) for i in range(0, len(dry), hop)])
+    k = np.hanning(301) / np.hanning(301).sum()
+    loud = 20 * np.log10(np.sqrt(np.convolve(frames ** 2, k, "same")) + 1e-4)[:len(frames)]
+    ride = np.clip((loud - np.percentile(loud, 70)) * 0.35, -4, 1.5)
+    k = np.hanning(41) / np.hanning(41).sum()
+    singing = np.convolve((frames > 10 ** (-32 / 20)).astype(float), k, "same")[:len(frames)]
+    gain = 10 ** ((ride + 1.5 * (1 - singing)) / 20)
+    gain = np.interp(np.arange(n), np.arange(len(gain)) * hop, gain).astype(np.float32)
+    band = np.zeros((2, n), np.float32)
+    for s, y in zip(a["stems"], stems):
+        y = Pedalboard([HighpassFilter(40), PeakFilter(2500, -2.5, 0.8)])(fit(y), sr)
+        band += y * (0.12 / _rms(y.T, -30) * 10 ** ((float(s["base_db"]) + float(s.get("db", 0))) / 20))
+    band *= gain
+    mix = voice + band
+    on = np.where(np.abs(band).max(axis=0) > 0.01)[0]          # never start on dead air
+    first = min(int(on[0]) if len(on) else lead, lead)
+    mix = mix[:, max(0, first - sr // 4):]
+    mix *= 0.14 / _rms(mix.T)
+    over = np.abs(mix) - 0.7
+    mix = np.where(over > 0, np.sign(mix) * (0.7 + 0.26 * np.tanh(over / 0.26)), mix)
+    k = int(0.02 * sr)
+    mix[:, :k] *= np.linspace(0, 1, k)
+    mix[:, -sr:] *= np.linspace(1, 0, sr) ** 1.5
+    out = Path(a["out_dir"])
+    out.mkdir(parents=True, exist_ok=True)
+    sf.write(str(out / "mix.wav"), np.clip(mix.T, -0.99, 0.99), sr)
+    _ffmpeg(out / "mix.wav", out / "mix.mp3", extra=("-b:a", "256k"))
+    (out / "mix.wav").unlink()
+    return {"duration_s": round(mix.shape[1] / sr, 2)}
+
+
 OPS = {"clean": op_clean, "prepare": op_prepare, "train_slice": op_train_slice,
        "finalize": op_finalize, "resing": op_resing, "convert": op_convert,
-       "separate": op_separate}
+       "separate": op_separate, "tune": op_tune, "fit": op_fit, "listen": op_listen, "tanpura": op_tanpura, "mix": op_mix}
 
 if __name__ == "__main__":
     op, args_path, result_path = sys.argv[1], sys.argv[2], sys.argv[3]

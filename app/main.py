@@ -23,7 +23,7 @@ from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                PlainTextResponse, RedirectResponse)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from app import (a2a, agent, agentfiles, auth, batiyao, editor, db, feedback, footage, library, gpuqueue, images, mcp, music, oauth, podcast, render, service, speech, styles,
+from app import (a2a, agent, agentfiles, auth, band, batiyao, editor, db, feedback, footage, library, gpuqueue, images, mcp, music, oauth, podcast, render, service, sing, speech, styles,
                  voices, wis)
 from app.config import cfg
 
@@ -671,7 +671,8 @@ def _music_json(row) -> dict:
            "created": _iso(row["created_at"]), "result": music.meta(row),
            "position": gpuqueue.position("music", row["id"]),
            "deletes": service.retention(row["updated_at"])}
-    if row["status"] == "succeeded":
+    # A song waiting for more takes of its band is still there to play.
+    if row["status"] == "succeeded" or (row["status"] != "failed" and row["path"]):
         out["audio"] = f"/music/{row['id']}/audio"
     return out
 
@@ -852,7 +853,8 @@ async def music_page(request: Request):
         "languages": music.LANGUAGES, "max_lyrics": music.MAX_LYRICS,
         "max_prompt": music.MAX_PROMPT, "min_s": music.MIN_S, "max_s": music.MAX_S,
         "per_hour": cfg.USER_MUSIC_PER_HOUR, "projects": _projects_of(user),
-        "models": music.MODELS})
+        "models": music.MODELS, "band_styles": band.STYLES, "tunings": sing.TUNING,
+        "sing_min_s": sing.MIN_S, "sing_max_s": sing.MAX_S})
 
 
 @app.get("/api/music")
@@ -873,7 +875,8 @@ async def music_create(request: Request):
         if upload is not None and getattr(upload, "filename", ""):
             return await upload.read()
         if form.get(f"{prefix}_music_id"):
-            return music.source_from_music(user, str(form[f"{prefix}_music_id"]))
+            return music.source_from_music(user, str(form[f"{prefix}_music_id"]),
+                                           str(form.get("task") or ""))
         return None
 
     music_id = await music.create(
@@ -891,7 +894,9 @@ async def music_create(request: Request):
         source_music_id=None if (getattr(form.get("source_file"), "filename", "")
                                  or not form.get("source_music_id"))
         else str(form["source_music_id"]),
-        reference=await audio("reference"), model=str(form.get("model") or "") or None)
+        reference=await audio("reference"), model=str(form.get("model") or "") or None,
+        tuning=str(form.get("tuning") or "") or None,
+        band_style=str(form.get("band_style") or "") or None)
     return {"id": music_id}
 
 
@@ -918,6 +923,34 @@ async def music_audio(request: Request, music_id: str, download: int = 0):
     safe = "".join(c for c in (row["title"] or "song") if c.isalnum() or c in " -_").strip()
     return FileResponse(row["path"], media_type="audio/mpeg",
                         filename=f"{safe or 'song'}.mp3" if download else None)
+
+
+@app.post("/api/music/{music_id}/mix")
+async def music_mix(request: Request, music_id: str):
+    """New levels for a song in the person's own voice, from its kept parts (CPU, seconds)."""
+    user = _user(request)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "send {voice_db, band_db, take}")
+    return {"result": await sing.remix(user, music_id, body.get("voice_db"),
+                                       body.get("levels") or {}, body.get("band_db"),
+                                       body.get("take"))}
+
+
+@app.post("/api/music/{music_id}/more")
+async def music_more(request: Request, music_id: str):
+    """Three more takes of the band for a song in the person's own voice."""
+    sing.more(_user(request), music_id)
+    return {"ok": True}
+
+
+@app.get("/music/{music_id}/part/{name}")
+async def music_part(request: Request, music_id: str, name: str):
+    path = sing.stem(_user(request), music_id, name)
+    return FileResponse(path, media_type="audio/mpeg" if path.suffix == ".mp3" else "audio/flac")
 
 
 @app.post("/api/music/{music_id}/delete")
@@ -1001,13 +1034,16 @@ async def signed_speech(speech_id: str, exp: int, sig: str, download: int = 0):
 
 
 @app.get("/m/{music_id}/{exp}/{sig}/song.mp3")
-async def signed_music(music_id: str, exp: int, sig: str, download: int = 0):
-    """A generated song, for a link handed out by an assistant."""
+async def signed_music(music_id: str, exp: int, sig: str, download: int = 0, take: int = 0):
+    """A generated song, for a link handed out by an assistant. `take`: one take of its band."""
     row = db.one("SELECT * FROM music WHERE id=?", (music_id,)) \
         if service.signed_ok("music", music_id, exp, sig) else None
     if row is None or not row["path"] or not Path(row["path"]).exists():
         raise HTTPException(404, "this link is not valid, or it has expired")
-    return FileResponse(row["path"], media_type="audio/mpeg",
+    path = sing.folder(row) / f"take{take}.mp3" if take else Path(row["path"])
+    if not path.exists():
+        raise HTTPException(404, "no such take")
+    return FileResponse(path, media_type="audio/mpeg",
                         filename=f"{music_id}.mp3" if download else None)
 
 

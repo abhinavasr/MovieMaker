@@ -9,7 +9,10 @@ function statusLine(it) {
     const why = it.message && it.message !== 'queued' ? ` — ${esc(it.message)}` : '';
     return `<span class="meta">${pos}${why}. It starts by itself when the card is free.</span>`;
   }
-  if (it.status === 'generating') return '<span class="meta">Generating…</span>';
+  if (it.status === 'generating') {
+    const stage = it.message && it.message !== 'generating' ? it.message : 'generating';
+    return `<span class="meta">${esc(stage[0].toUpperCase() + stage.slice(1))}…</span>`;
+  }
   if (it.status === 'failed') return `<span class="error meta">${esc(it.error || 'failed')}</span>`;
   return '';
 }

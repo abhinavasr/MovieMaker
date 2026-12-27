@@ -157,7 +157,8 @@ VoxCPM2 (Thiri, Nandar, Kyaw, U_Ba or a clone; detected automatically). Hindi: n
 (Meera default, Anaya, Arjun, Vikram) or the Qwen voices. Poll get_speech; give audio_url.
 SONGS generate_music (ACE-Step 1.5): a one-sentence description (lyrics written for you) or your own
 lyrics with [Verse]/[Chorus] and a style, optional reference track; also cover, repaint, stem,
-add a layer, extend, accompany. Described songs get their words from the studio's own writer,
+add a layer, extend, accompany. THEIR OWN SINGING -> task my_voice: tunes their real voice and plays a
+band round it, three takes to choose from (band_style auto/indian/filmi; style = mood, instruments). Described songs get their words from the studio's own writer,
 checked family-safe and on the subject before singing. Karaoke (the song without its singer):
 task extract + track instrumental. Queued behind pictures/videos; poll get_music.
 PERSONAL VOICES: the person trains their own voice in the browser (get_voice_upload_link); then

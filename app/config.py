@@ -59,6 +59,8 @@ class Config:
     # ACE Music V1 Flash, the optional music model (2026-12-13): the on-demand shim in
     # music-flash/shim.py. ACE-Step (MUSIC_URL) stays the default.
     MUSIC_FLASH_URL = _s("STUDIO_MUSIC_FLASH_URL", "http://music-flash:8002").rstrip("/")
+    # The band for "Sing it yourself" (2026-12-27): DiffSynth-Music, band/server.py.
+    BAND_URL = _s("STUDIO_BAND_URL", "http://band:8101").rstrip("/")
     RVC_URL = _s("STUDIO_RVC_URL", "http://rvc:8098").rstrip("/")
     STYLE_URL = _s("STUDIO_STYLE_URL", "http://music-train:8001").rstrip("/")
     TRAINING_DIR = Path(_s("STUDIO_TRAINING_DIR", "/training"))

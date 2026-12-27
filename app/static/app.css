@@ -381,3 +381,24 @@ a.lib-card:hover { border-color: var(--accent); }
 .agents-steps li > .muted { display: block; font-size: .85rem; margin-top: 4px; }
 .agents-steps .copy { margin-top: 6px; }
 .agents-tip { font-size: .85rem; margin: 0; }
+
+/* Music: sing it yourself (2026-12-26) */
+.sing-step { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; min-width: 0; }
+.sing-step legend { padding: 0 0 6px; }
+.sing-step > label, .ba label { display: grid; gap: 5px; font-size: .88rem; }
+.sing-rec .btn.recording { color: var(--bad); border-color: var(--bad); }
+.sing-rec { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sing-rec input[type=file] { width: auto; max-width: 100%; }
+.chip.pick { display: inline-flex; align-items: center; gap: 5px; flex-direction: row; }
+.chip.pick input { width: auto; margin: 0; }
+.chip.pick:has(input:disabled) { opacity: .5; cursor: default; }
+.mixer { display: grid; gap: 8px; padding-top: 10px; }
+.mixrow { display: grid; grid-template-columns: minmax(100px, 150px) minmax(80px, 1fr) 56px 62px; align-items: center; gap: 10px; font-size: .88rem; }
+.mixrow output { text-align: right; font-variant-numeric: tabular-nums; }
+.ba { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+.ba audio { width: 100%; }
+@media (max-width: 480px) { .mixrow { grid-template-columns: 1fr 56px 62px; } .mixrow > span:first-child { grid-column: 1 / -1; } }
+.takes { display: grid; gap: 8px; padding: 10px 0; }
+.take { display: grid; grid-template-columns: 4.2em minmax(0, 1fr) 7.5em; align-items: center; gap: 10px; }
+.take audio { width: 100%; }
+@media (max-width: 560px) { .take { grid-template-columns: minmax(0, 1fr) auto; } .take audio { grid-column: 1 / -1; grid-row: 2; } }

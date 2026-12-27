@@ -336,6 +336,56 @@ services:
       driver: json-file
       options: {max-size: "10m", max-file: "3"}
 
+  # The band behind "Sing it yourself" (2026-12-27): DiffSynth-Music plays round the person's own
+  # singing. Chosen by the owner in blind tests over ACE-Step's instrument-by-instrument method.
+  # Used by app/band.py and by the Batiyao engine's build_band (~/batiyao-mcp). Each job is its own
+  # process, so nothing stays on the card or in RAM between jobs. band-models/lib is DiffSynth-
+  # Studio (commit in band-models/DIFFSYNTH_COMMIT) plus the few packages the image lacks.
+  band:
+    image: studio-tts-my:latest
+    container_name: story-studio-band
+    restart: unless-stopped
+    user: "${STUDIO_UID:-1000}:${STUDIO_GID:-1000}"
+    command: ["python", "-m", "uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8101"]
+    working_dir: /studio-band
+    environment:
+      HOME: /tmp
+      USER: studio
+      PYTHONPATH: /lib-band
+      PYTHONDONTWRITEBYTECODE: "1"
+      DIFFSYNTH_SKIP_DOWNLOAD: "True"
+      DIFFSYNTH_MODEL_BASE_PATH: /models
+      HF_HUB_OFFLINE: "1"
+      TORCHINDUCTOR_CACHE_DIR: /tmp/ti
+      TRITON_CACHE_DIR: /tmp/triton
+      NUMBA_CACHE_DIR: /tmp/numba
+      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
+    volumes:
+      - ./band:/studio-band:ro
+      - ./band-models/lib:/lib-band:ro
+      - ./band-models/diffsynth:/models/DiffSynth-Studio/DiffSynth-Music:ro
+    networks:
+      - default
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    shm_size: "4gb"
+    mem_limit: 48g
+    memswap_limit: 48g
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8101/healthz',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+
   # The style engine (layer 3): ACE-Step for singing-style LoKr training and for songs
   # rendered with a person's style adapter. Separate from `music` because it must run
   # with offload OFF (preprocess breaks with it on) and must exit after each job
@@ -453,6 +503,7 @@ services:
     volumes:
       - ./rvc/server.py:/studio-rvc/server.py:ro
       - ./rvc/ops.py:/studio-rvc/ops.py:ro
+      - ./rvc/tune.py:/studio-rvc/tune.py:ro
       - ${STUDIO_RVC_VENV:-/home/abhinava/Documents/RVC-Docker/venv}:/app/venv:ro
       - ./rvc-data/models:/models
       - ${STUDIO_RVC_BASE:-/home/abhinava/Documents/RVC-Docker/models/rvc}/embedders:/models/rvc/embedders:ro

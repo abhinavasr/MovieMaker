@@ -222,6 +222,10 @@ async def _gpu_ready(kind: str, need_mb: int | None = None) -> tuple[bool, str]:
 
 
 def _set(kind: str, row_id: str, **fields) -> None:
+    if kind == "music" and fields.get("status") == "failed":
+        from app import sing
+        if sing.keep_song(row_id, str(fields.get("error") or "please try again")):
+            return
     sets = ", ".join(f"{k}=?" for k in fields)
     db.run(f"UPDATE {kind} SET {sets}, updated_at=? WHERE id=?",
            (*fields.values(), db.now(), row_id))

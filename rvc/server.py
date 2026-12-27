@@ -31,7 +31,9 @@ for d in (INBOX, OUT, DATA / "datasets", DATA / "work"):
 OPS = Path(__file__).with_name("ops.py")
 MAX_UPLOAD = 100 * 1024 * 1024
 OP_TIMEOUT = {"clean": 900, "prepare": 3600, "train_slice": 1800, "finalize": 1800,
-              "resing": 1800, "convert": 900, "separate": 1200}
+              "resing": 1800, "convert": 900, "separate": 1200,
+              "tune": 900, "fit": 300, "listen": 180, "tanpura": 120, "mix": 300}
+CPU_OPS = {"fit", "listen", "tanpura", "mix"}         # never wait behind a training run for the card
 ID = re.compile(r"^[a-z]{3,5}_[A-Za-z0-9]{6,40}$")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -49,24 +51,31 @@ def _id(value: str, what: str) -> str:
 
 async def _run(op: str, args: dict) -> dict:
     """Run one ops.py operation in a child process. 503 = GPU full, try again later."""
+    if op in CPU_OPS:
+        return await _child(op, args, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
     async with gpu:
         state.update(busy=op, since=time.time())
-        with tempfile.TemporaryDirectory() as tmp:
-            a, r = Path(tmp) / "args.json", Path(tmp) / "result.json"
-            a.write_text(json.dumps(args))
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, str(OPS), op, str(a), str(r), cwd=os.getenv("HOME", "/cache"))
-            try:
-                await asyncio.wait_for(proc.wait(), OP_TIMEOUT[op])
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                raise HTTPException(500, f"{op} took longer than {OP_TIMEOUT[op] // 60} minutes")
-            finally:
-                state.update(busy=None, since=None)
-            if not r.exists():
-                raise HTTPException(500, f"{op} crashed (exit {proc.returncode})")
-            res = json.loads(r.read_text())
+        try:
+            return await _child(op, args)
+        finally:
+            state.update(busy=None, since=None)
+
+
+async def _child(op: str, args: dict, env: dict | None = None) -> dict:
+    with tempfile.TemporaryDirectory() as tmp:
+        a, r = Path(tmp) / "args.json", Path(tmp) / "result.json"
+        a.write_text(json.dumps(args))
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, str(OPS), op, str(a), str(r), cwd=os.getenv("HOME", "/cache"), env=env)
+        try:
+            await asyncio.wait_for(proc.wait(), OP_TIMEOUT[op])
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            raise HTTPException(500, f"{op} took longer than {OP_TIMEOUT[op] // 60} minutes")
+        if not r.exists():
+            raise HTTPException(500, f"{op} crashed (exit {proc.returncode})")
+        res = json.loads(r.read_text())
     if not res["ok"]:
         if res.get("oom"):
             raise HTTPException(503, "the GPU is out of memory")
@@ -192,6 +201,64 @@ async def separate(job: str = Form(...), file: UploadFile = File(...)):
     finally:
         src.unlink(missing_ok=True)
     return {"files": sorted(p.name for p in _out(job).iterdir())}
+
+
+@app.post("/tune")
+async def tune(job: str = Form(...), file: UploadFile = File(...), level: str = Form("natural")):
+    """A person's own singing, cleaned and gently tuned -> voice.wav, and what was heard in it."""
+    src = await _save(file)
+    try:
+        return await _run("tune", {"job": job, "src": str(src), "out_dir": str(_out(job)),
+                                   "level": level})
+    finally:
+        src.unlink(missing_ok=True)
+
+
+@app.post("/fit")
+async def fit(spec: str = Form(...), takes: list[UploadFile] = File(...)):
+    """Which take of an instrument layer sits best under the sung notes. CPU."""
+    paths = []
+    try:
+        for t in takes:
+            paths.append(await _save(t))
+        return await _run("fit", {**json.loads(spec), "takes": [str(p) for p in paths]})
+    finally:
+        for p in paths:
+            p.unlink(missing_ok=True)
+
+
+@app.post("/listen")
+async def listen(file: UploadFile = File(...)):
+    """Key and tempo of a part that is not singing. CPU."""
+    src = await _save(file)
+    try:
+        return await _run("listen", {"src": str(src)})
+    finally:
+        src.unlink(missing_ok=True)
+
+
+@app.post("/tanpura")
+async def tanpura(job: str = Form(...), spec: str = Form(...)):
+    """A tanpura drone in the singer's own Sa -> tanpura.wav. CPU."""
+    return await _run("tanpura", {**json.loads(spec), "out_dir": str(_out(job))})
+
+
+@app.post("/mix")
+async def mix(job: str = Form(...), spec: str = Form(...), voice: UploadFile = File(...),
+              stems: list[UploadFile] = File([])):
+    """The voice in front of its instrument layers -> mix.mp3. CPU, so levels change at once."""
+    a = json.loads(spec)
+    paths = [await _save(voice)]
+    try:
+        for t in stems:
+            paths.append(await _save(t))
+        if len(a["stems"]) != len(stems):
+            raise HTTPException(400, "one level per stem is needed")
+        a["stems"] = [{**s, "path": str(p)} for s, p in zip(a["stems"], paths[1:])]
+        return await _run("mix", {**a, "voice": str(paths[0]), "out_dir": str(_out(job))})
+    finally:
+        for p in paths:
+            p.unlink(missing_ok=True)
 
 
 @app.get("/out/{job}/{name}")

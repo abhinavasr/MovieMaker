@@ -368,6 +368,7 @@ For a person's own **trained** voice, use Part C (`speak_as_voice`), not a quick
 | `extract` | a `source_*` + `track` (vocals, drums, bass…) | Pulls out one stem | XL base |
 | `add_layer` | a `source_*` + `track` + `style` describing the new part (**required**) | Generates a new stem that fits | XL base |
 | `accompany` | a `source_*` + `instruments` + `style` (**required**) | Builds a band around a single part (e.g. an a-cappella vocal) | XL base |
+| `my_voice` | a `source_*` of the person singing [+ `band_style`, `style`, `band`, `tuning`] | Cleans and gently tunes **their own** voice (never replaced by a model's) and plays a whole band round it; three takes to choose from | DiffSynth-Music |
 
 - **Sources:** give exactly one of `source_music_id`, `source_speech_id`, `source_file`, `source_base64` or
   `source_url`; the same forms work for `reference_*`.
@@ -420,7 +421,7 @@ same style.
 
 ## Part B — MCP tool reference (generated from the live server)
 
-54 tools. Each one is `tools/call` with `{"name": …, "arguments": {…}}`. Arguments not listed are rejected (`additionalProperties: false`).
+62 tools. Each one is `tools/call` with `{"name": …, "arguments": {…}}`. Arguments not listed are rejected (`additionalProperties: false`).
 
 ### Video projects
 
@@ -440,7 +441,7 @@ Everything about one project: story, settings, pictures, each scene's prompt, re
 
 #### `create_project` — Create a project
 
-Start a new video project. It has no pictures yet; add them next. Choose its shape HERE, first, and draw every picture for it in that same shape (generate_image orientation = this orientation) -- a picture of another shape is cropped to fit.
+Starts a new, empty project: no video is made by this call. It returns project_id; nothing is made until render_video. Next: add_file a picture (or a video to restyle), or for a clip from words alone call render_video straight away -- it draws the starting picture. Choose its shape HERE, first, and draw every picture for it in that same shape (generate_image orientation = this orientation) -- a picture of another shape is cropped to fit.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -451,6 +452,7 @@ Start a new video project. It has no pictures yet; add them next. Choose its sha
 | `aspect` | string — one of: `9:16`, `16:9`, `1:1`, `2.39:1` |  | The film's shape, as in the New production form: 9:16 vertical, 16:9 widescreen, 1:1 square, 2.39:1 cinema (rendered 16:9, cropped to scope on export). Overrides orientation. Draw pictures in the matching orientation (2.39:1 -> landscape). |
 | `orientation` | string — one of: `portrait`, `landscape`, `square` |  | The film's shape: landscape 864x480 (16:9, most films and storybooks), portrait 480x864 (9:16, phone videos), square 640x640. If the person did not say, pick what suits the request. |
 | `story` | string |  | Storyboard: the story to split into scenes. Single: the prompt itself — motion, camera and sound. |
+| `new_version` | boolean |  | Only when the person explicitly asked for a SEPARATE new production next to an existing one with the same title or story. Otherwise fix the existing one in place. |
 
 #### `update_project` — Change story or settings
 
@@ -479,21 +481,22 @@ Add pictures (PNG/JPEG/WebP) or audio to a project from public http(s) URLs, in 
 
 #### `add_file` — Add an attached or generated file
 
-Add ONE picture (PNG/JPEG/WebP) or audio file that is in this conversation — an image you generated or a file the person attached — to a project. Pass it as `file`, or pass `image_id` for a picture made with generate_image, or `speech_id` for a clip made with generate_speech, or `music_id` for a song from generate_music. Call once per file, in the order the pictures should be numbered. Use this instead of get_upload_link whenever the file lives in the chat.
+Add ONE picture (PNG/JPEG/WebP), audio file (WAV/MP3/M4A) or video (MP4/MOV/WebM) to a project -- one you generated or the person attached. Pictures and audio up to 16 MB; a video up to 95 MB goes into a storyboard project as a new scene whose look is changed as `change` says (restyle), keeping its action and sound. Pass it as `file` (or `base64` with `filename`), or pass `image_id` for a picture made with generate_image, `speech_id` for spoken audio from generate_speech, or `music_id` for a song from generate_music. Call once per file, in the order the pictures should be numbered. Use this instead of get_upload_link whenever the file lives in the chat.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
 | `image_id` | string |  | A finished picture from generate_image, e.g. img_1a2b… |
-| `speech_id` | string |  | A finished clip from generate_speech, e.g. spk_1a2b… — added as audio (a storyboard soundtrack). |
+| `speech_id` | string |  | Finished spoken audio from generate_speech, e.g. spk_1a2b… — added as audio (a storyboard soundtrack). |
 | `music_id` | string |  | A finished song from generate_music, e.g. mus_1a2b… — added as audio (a storyboard soundtrack). |
 | `file` | object {download_url, file_id} |  | The conversation file to add. |
 | `base64` | string |  | Alternative to `file`: the file's bytes, base64 encoded. Only practical for small files. |
-| `filename` | string |  | Optional name; its extension decides picture vs audio. |
+| `filename` | string |  | Optional name; its extension decides picture, audio or video (.mp4/.mov/.webm); without one the bytes decide. |
+| `change` | string |  | Video only: what to change in it, e.g. "a hand-drawn cartoon" or "it is snowing". Its action and sound are kept; up to the first 14 s are restyled. |
 
 #### `get_upload_link` — Get an upload link *(read-only)*
 
-A one-hour link that accepts picture and audio files for one project by HTTP POST, with a ready curl command — for files on a disk you can reach with a shell. For a file in this conversation (generated or attached), use add_file instead.
+A one-hour link that accepts picture and audio files (not video) for one project by HTTP POST, with a ready curl command — for files on a disk you can reach with a shell. For a file in this conversation (generated or attached), use add_file instead.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -501,7 +504,7 @@ A one-hour link that accepts picture and audio files for one project by HTTP POS
 
 #### `plan_scenes` — Plan scenes from the story *(destructive)*
 
-Storyboard only. Split the project's story into one scene prompt per picture, REPLACING the current scenes. Skip this if you would rather write the prompts yourself with set_scenes.
+In an existing project: split its story into one scene prompt per picture, REPLACING the current scenes (storyboard projects only). Skip this if you would rather write the prompts yourself with set_scenes.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -509,7 +512,7 @@ Storyboard only. Split the project's story into one scene prompt per picture, RE
 
 #### `set_scenes` — Write scene prompts
 
-Storyboard only. Set the prompt, title, length or use_case of scenes by number (scene 1 is the first picture). Only the scenes listed change. A prompt should say what moves and how the camera moves — not describe the still picture. use_case picks the model: animate (default), perform, longtalk, talk2, motion, recast, restyle; then give the scene its video (set_scene_video) or voices (set_scene_voice) when that use case needs them.
+In an existing project: set the prompt, title, length or use_case of scenes by number (storyboard projects only; scene 1 is the first picture). Only the scenes listed change. A prompt should say what moves and how the camera moves — not describe the still picture. use_case picks the model: animate (default), perform, longtalk, talk2, motion, recast, restyle; then give the scene its video (set_scene_video) or voices (set_scene_voice) when that use case needs them.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -518,7 +521,7 @@ Storyboard only. Set the prompt, title, length or use_case of scenes by number (
 
 #### `render_video` — Generate or regenerate the video
 
-Queue a render of the project as it now stands, replacing its previous video. Storyboard: renders every scene and joins them, or pass `scenes` to regenerate only those and keep the other clips. Single: renders the one clip. Returns immediately — poll get_status. Uses real GPU time and counts against the account's hourly render limit.
+Makes the project's video: queues it and returns at once (poll get_status); uses the studio's GPU and counts toward the hourly render limit. A single clip with no picture gets one first: the studio draws the starting picture from the story (about 20 s), so a video from words is create_project + render_video. It replaces the project's previous video. Storyboard: renders every scene and joins them, or pass `scenes` to regenerate only those and keep the other clips. Single: renders the one clip.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -535,7 +538,7 @@ Render progress for a project, per scene, and the video download link once it ha
 
 #### `cancel_render` — Cancel a render
 
-Stop a queued or running render and free the GPU. The previous video, if any, is kept.
+Stops a project's queued or running render and frees the GPU; the previous video, if any, is kept.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -545,12 +548,12 @@ Stop a queued or running render and free the GPU. The previous video, if any, is
 
 #### `generate_image` — Generate a picture
 
-Make a still picture on the studio's GPU. With only a prompt it is text-to-image. With source pictures it is image-to-image: the prompt says what to change, or how to combine them ("the person in picture 1 standing in the room from picture 2"). Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project `pictures` and `urls` — numbered in THAT order, which is what "picture 1" in the prompt refers to. An edit with no size given comes back at the first source's size. `model`: leave it out -- minimax-h3-image (the default) does text-to-image, edits and pictures from references (<Picture 1>...), keeping a person's identity. nemotron-image composes crowded, many-subject scenes but takes no source pictures. Use a qwen-image model ONLY when the person explicitly asks for Qwen. Usually returns the finished picture within the call; if `status` is not `succeeded`, call get_image. Counts against the account's hourly image limit.
+Makes a picture from words, or changes the person's photo (a cartoon, a new background), on the studio's GPU. With only a prompt it is text-to-image. With source pictures it is image-to-image: the prompt says what to change, or how to combine them ("the person in picture 1 standing in the room from picture 2"). Up to 4 sources, from any mix of `file`, `base64`, `image_ids`, project `pictures` and `urls` — numbered in THAT order, which is what "picture 1" in the prompt refers to. An edit with no size given comes back at the first source's size. `model`: leave it out -- minimax-h3-image (the default) does text-to-image, edits and pictures from references (refer to them as <Picture 1>, <Picture 2>...), keeping a person's identity. nemotron-image composes crowded, many-subject scenes best but takes no source pictures. Use a qwen-image model ONLY when the person explicitly asks for Qwen. Usually returns the finished picture within the call; if `status` is not `succeeded`, call get_image. Counts against the account's hourly image limit.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `prompt` | string | **yes** | What to draw, or for image-to-image, what to change. |
-| `model` | string — one of: `minimax-h3-image`, `nemotron-image`, `qwen-image-2.1-turbo`, `qwen-image-2.1`, `qwen-image-edit-2511` |  | minimax-h3-image: the default for everything (text-to-image, edits, up to 16 references, keeps identity; ~15 s up to 2048²); nemotron-image: busy scenes, text only, ~30 s; qwen-*: ONLY when the person explicitly asks for Qwen |
+| `model` | string — one of: `minimax-h3-image`, `nemotron-image`, `qwen-image-2.1-turbo`, `qwen-image-2.1`, `qwen-image-edit-2511` |  | minimax-h3-image: MiniMax H3-Image — the default for everything: text-to-image, edits and pictures from up to 16 references (<Picture 1>...) keeping a character's identity; ~15 s up to 2048x2048; nemotron-image: Nemotron-Labs-Image — for BUSY scenes (crowds, markets, many subjects); text only (no source pictures), ~30 s; the studio's planner picks it per shot; qwen-image-2.1-turbo: Qwen-Image-2.1 turbo — ONLY when the person explicitly asks for Qwen; ~10 s; qwen-image-2.1: Qwen-Image-2.1 base — ONLY when the person explicitly asks for Qwen; slower (25 steps); qwen-image-edit-2511: Qwen-Image-Edit 2511 — ONLY when the person explicitly asks for Qwen; up to 3 source pictures |
 | `orientation` | string — one of: `square`, `portrait`, `landscape` |  | square 1024x1024, portrait 864x1536, landscape 1536x864. For a storyboard scene, match the project's orientation. |
 | `width` | integer (≥ 256, ≤ 2048) |  | Exact size instead of orientation; give height too. |
 | `height` | integer (≥ 256, ≤ 2048) |  |  |
@@ -572,7 +575,7 @@ Status of a picture from generate_image; once it has succeeded, the picture itse
 
 #### `list_images` — List pictures *(read-only)*
 
-The signed-in person's 30 most recent pictures from generate_image, newest first, with prompts and download links.
+Lists the pictures the person has made with generate_image: the 30 most recent, newest first, with prompts and download links.
 
 *No arguments.*
 
@@ -580,7 +583,7 @@ The signed-in person's 30 most recent pictures from generate_image, newest first
 
 #### `generate_speech` — Speak text aloud
 
-Turn text into speech with Qwen3-TTS on the studio's GPU. By default a preset `speaker` reads it (Ryan if none given), optionally steered with `instruct`. To speak in someone else's voice instead, pass ONE reference clip (`file`, `reference_base64` or `reference_url`, 5-30 s of clear speech). BURMESE: text in Burmese script (or language=Burmese) is spoken by a separate engine, VoxCPM2, with its own speakers Thiri (default), Nandar, Kyaw and U_Ba; the other speakers cannot speak Burmese and these four speak only Burmese. A clone can speak Burmese whatever language the clip is in; for Burmese the clone uses the audio only, so reference_text, match and temperature have no effect. HINDI: text in Devanagari (or language=Hindi) has two choices of voice. The default is one of four native Hindi speakers on VoxCPM2: Meera (default), Anaya, Arjun, Vikram; they speak only Hindi and pronounce it like native speakers. Any of the nine Qwen speakers (Ryan, Serena, ...) can also be picked for Hindi: clear, but with a noticeable foreign accent. Hindi clones run on VoxCPM2 like Burmese ones. SANSKRIT ŚLOKA CHANT: language=Sanskrit (or speaker=Vagdhenu) CHANTS the text as a traditional recitation with Vāgdhenu, a metre-aware model with one voice. It is never auto-detected, because Hindi and Sanskrit share Devanagari. Pass the verse in any Indian script or IAST; several ślokas (each ending in ॥) are chanted one by one and joined. The metre is detected unless `meter` is given; the result's message names the metre used. No cloning and no `instruct`. By default (match=style) the clone copies the speaker's accent, pace and delivery: that needs the clip's exact words, which are transcribed automatically if `reference_text` is not given (pass it when you know it — accuracy matters). match=timbre copies only the voice colour. `takes` (1-3) makes variations to choose from; `seed` repeats one. Up to 1200 characters per clip — split longer text. Usually returns the finished clip within the call; if `status` is not `succeeded`, call get_speech. While the GPU is busy with pictures or videos the clip waits in a queue (the reply says its position) and runs when the card is free. Counts against the account's hourly speech limit.
+Turn text into speech with Qwen3-TTS on the studio's GPU. By default a preset `speaker` reads it (Ryan if none given), optionally steered with `instruct`. To speak in someone else's voice instead, pass ONE reference audio clip (`file`, `reference_base64` or `reference_url`, 5-30 s of clear speech). BURMESE: text in Burmese script (or language=Burmese) is spoken by a separate engine, VoxCPM2, with its own speakers Thiri (default), Nandar, Kyaw and U_Ba; the other speakers cannot speak Burmese and these four speak only Burmese. A clone can speak Burmese whatever language the clip is in; for Burmese the clone uses the audio only, so reference_text, match and temperature have no effect. HINDI: text in Devanagari (or language=Hindi): native VoxCPM2 speakers Meera (default), Anaya, Arjun, Vikram (Hindi only), or any Qwen speaker with a foreign accent; Hindi clones run on VoxCPM2. SANSKRIT ŚLOKA CHANT: language=Sanskrit (or speaker=Vagdhenu) CHANTS the text as a traditional recitation with Vāgdhenu, a metre-aware model with one voice. It is never auto-detected, because Hindi and Sanskrit share Devanagari. Pass the verse in any Indian script or IAST; several ślokas (each ending in ॥) are chanted one by one and joined. The metre is detected unless `meter` is given; the result's message names the metre used; no cloning or `instruct`. By default (match=style) the clone copies the speaker's accent, pace and delivery: that needs the clip's exact words, which are transcribed automatically if `reference_text` is not given (pass it when you know it — accuracy matters). match=timbre copies only the voice colour. `takes` (1-3) makes variations to choose from; `seed` repeats one. Up to 1200 characters per clip — split longer text. Usually finishes within the call; otherwise poll get_speech (it may wait in a queue behind pictures/videos; the reply gives its position).
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -591,24 +594,24 @@ Turn text into speech with Qwen3-TTS on the studio's GPU. By default a preset `s
 | `instruct` | string (max length 500) |  | Preset speakers only: how to say it, e.g. "warm and slow, like a bedtime story" or "angry, shouting". |
 | `file` | object {download_url, file_id} |  | Voice clone: an audio clip in this conversation. |
 | `reference_base64` | string |  | Voice clone: an audio clip's bytes, base64. |
-| `reference_url` | string |  | Voice clone: a public http(s) link to a clip. |
+| `reference_url` | string |  | Voice clone: a public http(s) link to an audio clip. |
 | `reference_text` | string |  | Voice clone: the exact words spoken in the reference clip. Transcribed automatically when omitted. |
 | `match` | string — one of: `style`, `timbre` |  | Voice clone: style (default) = accent, pace and delivery too; timbre = voice colour only. |
 | `temperature` | number (≥ 0.1, ≤ 1.5) |  | Expressiveness / variation. Clones default to 0.7; lower is flatter, higher is livelier. |
 | `seed` | integer (≥ 0) |  | Repeat a take exactly (same text, voice and settings). |
 | `takes` | integer (≥ 1, ≤ 3) |  | How many variations to make (each counts toward the hourly limit). |
 
-#### `get_speech` — Check a speech clip *(read-only)*
+#### `get_speech` — Check spoken audio *(read-only)*
 
-Status of a clip from generate_speech, and its audio link once it has succeeded.
+Status of spoken audio from generate_speech (sound only, no video), and its audio link once it has succeeded.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `speech_id` | string | **yes** | e.g. spk_1a2b… |
 
-#### `list_speech` — List speech clips *(read-only)*
+#### `list_speech` — List spoken audio *(read-only)*
 
-The signed-in person's 30 most recent clips from generate_speech, newest first, with their text and audio links.
+The signed-in person's 30 most recent audio clips from generate_speech, newest first, with their text and audio links.
 
 *No arguments.*
 
@@ -616,8 +619,8 @@ The signed-in person's 30 most recent clips from generate_speech, newest first, 
 
 #### `generate_music` — Make a song
 
-Make music with ACE-Step 1.5 on the studio's GPU. `task` picks what to do:
-- describe: one sentence in `description`; the model writes lyrics, style and structure itself.
+Make a song or music on the studio's GPU (ACE-Step 1.5 by default). `task` picks what to do:
+- describe: one sentence in `description`; the studio writes family-safe lyrics about it in the song's language and checks them before singing, plus the style.
 - custom (default): your `lyrics` — use [Verse], [Chorus], [Bridge], [Intro], [Outro] tags on their own lines — plus a `style` (genre, instruments, mood, vocal type, tempo: "female vocal, acoustic folk, fingerpicked guitar, warm, 90 bpm"). Set instrumental=true for no vocals. A reference_* track steers the sound.
 - cover: re-perform source_* in a new `style` (required) — the original words are kept unless you give new `lyrics`; `strength` 0-1 = how closely to follow the source (default 0.5; 0.3 = big genre change, 0.8 = subtle).
 - repaint: regenerate seconds `start`..`end` (3-90 s) of source_*; the rest is kept. `style`/`lyrics` default to the source song's.
@@ -625,12 +628,15 @@ Make music with ACE-Step 1.5 on the studio's GPU. `task` picks what to do:
 - add_layer: generate a new stem (`track`) that fits source_*; `style` describes only that new part (required).
 - extend: make source_* longer by `add_seconds` (10-120, default 30); optional `lyrics` are sung in the new part.
 - accompany: build `instruments` around a single track (e.g. a band under an a-cappella vocal); `style` describes the arrangement (required).
+- my_voice: the person SINGS in source_* (no music needed, 8 s to 5 min); their own voice is cleaned and gently tuned (`tuning`), never replaced, and a whole band is played round it, three takes to choose from. `band_style` auto, indian or filmi; `band` and `style` (mood, instruments wanted or not wanted) are requests; give `bpm` only if they sang to a known beat. Takes 2-4 minutes; get_music returns every take's link.
 For an uploaded source with no `lyrics`, the words are transcribed from it.
+`model`: ace-step (default) or flash = ACE Music V1 Flash, faster and strong on English songs and instrumentals; new songs (describe/custom) only, and it cannot sing Hindi -- Hindi, languages Flash lacks, a reference_* track and every edit task are made with ACE-Step (the result's model_used and model_note say so). Flash's engine starts for the job, so a Flash song takes up to a minute longer to begin.
 Usually 20-90 s once it starts. While the GPU is busy with pictures or videos it waits in a queue; the reply gives queue_position — then poll get_music every ~20 s. Give the person the audio_url. Counts against the account's hourly music limit.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
-| `task` | string — one of: `describe`, `custom`, `cover`, `repaint`, `extract`, `add_layer`, `extend`, `accompany` |  |  |
+| `task` | string — one of: `describe`, `custom`, `cover`, `repaint`, `extract`, `add_layer`, `extend`, `accompany`, `my_voice` |  |  |
+| `model` | string — one of: `ace-step`, `flash` |  | ace-step (default) or flash (optional: faster; English and instrumental new songs; not Hindi). |
 | `description` | string (max length 1000) |  | describe: what the song should be, e.g. "an upbeat Hindi wedding song about the monsoon". |
 | `lyrics` | string (max length 4000) |  | The words to sing, with [Verse]/[Chorus] section tags. |
 | `style` | string (max length 1000) |  | Genre, instruments, mood, vocal type, tempo. |
@@ -645,14 +651,17 @@ Usually 20-90 s once it starts. While the GPU is busy with pictures or videos it
 | `start` | number (≥ 0) |  | repaint: from (s). |
 | `end` | number (≥ 0) |  | repaint: to (s). |
 | `add_seconds` | number (≥ 10, ≤ 120) |  | extend: how many seconds to add (default 30). |
-| `track` | string — one of: `vocals`, `backing_vocals`, `drums`, `bass`, `guitar`, `keyboard`, `strings`, `synth`, `percussion`, `brass`, `woodwinds`, `fx` |  | extract / add_layer: which stem. |
+| `track` | string — one of: `vocals`, `backing_vocals`, `drums`, `bass`, `guitar`, `keyboard`, `strings`, `synth`, `percussion`, `brass`, `woodwinds`, `fx`, `instrumental` |  | extract / add_layer: which stem. vocals = only the voices; instrumental (extract only) = everything but the voices: the song without its singer, karaoke; drums, bass, guitar ... = only that instrument. |
 | `instruments` | array of string (vocals, backing_vocals, drums, bass, guitar, keyboard, strings, synth, percussion, brass, woodwinds, fx) |  | accompany: instruments to build around the track. |
+| `band` | array of string (tabla, mridangam, dholak, dhol, manjira, harmonium, tanpura, santoor, sitar, sarod, veena, sarangi, carnatic_violin, bansuri, shehnai, acoustic_guitar, piano, strings, synth_pad, bass, drums, lofi_beat, electric_guitar, flute, cello, saxophone) |  | my_voice: instruments to ask the band for; omit for auto. |
+| `band_style` | string — one of: `auto`, `indian`, `filmi` |  | my_voice: auto (default), indian = harmonium, tabla, bansuri; filmi = piano, guitar, strings, bansuri. |
+| `tuning` | string — one of: `light`, `natural`, `strong`, `off` |  | my_voice: how much to correct the pitch (default natural). |
 | `title` | string |  | Optional name for the song. |
-| `source_music_id` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany: an earlier song from generate_music. |
-| `source_speech_id` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany: a clip from generate_speech. |
-| `source_file` | object {download_url, file_id} |  | source track for cover/repaint/extract/add_layer/extend/accompany: an audio file in this conversation. |
-| `source_base64` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany: audio bytes, base64. |
-| `source_url` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany: a public http(s) link to audio. |
+| `source_music_id` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: an earlier song from generate_music. |
+| `source_speech_id` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: a clip from generate_speech. |
+| `source_file` | object {download_url, file_id} |  | source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: an audio file in this conversation. |
+| `source_base64` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: audio bytes, base64. |
+| `source_url` | string |  | source track for cover/repaint/extract/add_layer/extend/accompany/my_voice: a public http(s) link to audio. |
 | `reference_music_id` | string |  | Style reference (custom/describe): an earlier song from generate_music. |
 | `reference_speech_id` | string |  | Style reference (custom/describe): a clip from generate_speech. |
 | `reference_file` | object {download_url, file_id} |  | Style reference (custom/describe): an audio file in this conversation. |
@@ -722,7 +731,7 @@ Re-sing a song's lead vocal in the person's trained voice and mix it back onto t
 
 #### `sing_song` — Sing a new song in my voice
 
-Write (from `description`) or take (`lyrics` + optional `style`) a song, perform it in the person's range and manner from their voice profile, and sing it in their trained voice. About 1-2 minutes when the GPU is free.
+Sings a song in the person's own trained voice, from a `description` or `lyrics` + optional `style`. Needs a voice they have trained; for any other song use generate_music. It is performed in their range and manner from their voice profile. About 1-2 minutes when the GPU is free.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -756,6 +765,14 @@ A resing/song/speech job: when it has succeeded, audio_url and stems (links work
 | `job_id` | string | **yes** |  |
 
 ### Other
+
+#### `get_guide` — How to use Story Studio *(read-only)*
+
+The step-by-step recipe for a job, with the rules that keep the person's work safe. Call it BEFORE starting an episode, podcast or footage cut. topic: characters, sound, episode, podcast, footage, media, use_cases, editor (omit for the list).
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `topic` | string — one of: `characters`, `sound`, `episode`, `podcast`, `footage`, `media`, `use_cases`, `editor` |  |  |
 
 #### `add_footage` — Add the person's own videos and photos
 
@@ -795,7 +812,7 @@ Make a video from the person's own footage, every cut on the beat. kind: montage
 
 #### `footage_library` — Reuse the person's earlier footage and songs
 
-List what the person made or uploaded before in their other productions -- footage (already watched), songs (studio-written or uploaded) and clips the studio rendered -- or, with import_ids, bring the chosen ones into this production (no upload, no re-watching, no music writing). Offer it; import only what the person picks. An imported song is used with make_cut music=song song_id.
+In an existing project: bring in footage, songs or clips from the person's other productions, or list them to choose from. That is footage (already watched), songs (studio-written or uploaded) and clips the studio rendered; with import_ids the chosen ones come into this production (no upload, no re-watching, no music writing). Offer it; import only what the person picks. An imported song is used with make_cut music=song song_id.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -821,18 +838,39 @@ Change one shot made from the person's footage: another moment (item V<n>.<k> or
 | `seconds` | number |  |  |
 | `frame` | object |  |  |
 
-#### `set_cut_look` — Change the look of a footage cut
+#### `set_cut_look` — Put a template on a footage cut
 
-Change the look of a finished footage cut -- colour, fonts, transitions, opening and ending -- without re-cutting: the same moments and music, the shots re-rendered in seconds.
+Put a TEMPLATE on a finished footage cut without re-cutting -- colour, effects tied to the music (flash, zoom punch, glitch, zap, speed ramps...), transitions, text style, overlays and sound effects -- the same moments and music, re-rendered on the CPU in seconds. theme = a template id from list_templates.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `project_id` | string | **yes** |  |
-| `theme` | string — one of: `natural`, `energetic`, `cinematic`, `nostalgic`, `dreamy`, `chill`, `fun`, `clean`, `adventure`, `fresh` | **yes** |  |
+| `theme` | string | **yes** |  |
+| `sfx` | boolean |  |  |
+
+#### `list_templates` — List templates for a footage cut *(read-only)*
+
+The templates for a footage cut: built-in (velocity, glitch_drop, photo_dump, cinematic, ...), the person's own and shared ones, what each does, and which is in use.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** |  |
+
+#### `design_template` — Design new templates with the studio's AI
+
+Have the studio's thinking model design NEW templates for a cut from a vibe in the person's words, a trend they describe (style only, never a song), or a change to an existing template (base_template). They appear in the person's Templates gallery to preview and use.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** |  |
+| `vibe` | string |  |  |
+| `trend` | string |  |  |
+| `base_template` | string |  |  |
+| `count` | integer |  |  |
 
 #### `set_scene_video` — Give a scene its video
 
-Storyboard only. The video a scene works from, for use_case motion (copy its movements), recast (replace a person in it), restyle (change its look) or perform (a loose motion/camera guide). Either another scene's rendered clip (from_scene) or a public video URL (video_url, up to 95 MB).
+In an existing project: give a scene the video it works from (storyboard projects only), for use_case motion (copy its movements), recast (replace a person in it), restyle (change its look) or perform (a loose motion/camera guide). Either another scene's rendered clip (from_scene) or a public video URL (video_url, up to 95 MB).
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -843,7 +881,7 @@ Storyboard only. The video a scene works from, for use_case motion (copy its mov
 
 #### `set_scene_voice` — Give a scene its voice or song
 
-Storyboard only. For use_case longtalk (one voice or song, up to 60 s) or talk2 (speaker 1, then speaker 2). From a finished generate_speech result (speech_id), a generate_music result (music_id) or a public audio URL. The scene's length follows the voices.
+In an existing project: give a scene its voice or song (storyboard projects only), for use_case longtalk (one voice or song, up to 60 s) or talk2 (speaker 1, then speaker 2). From a finished generate_speech result (speech_id), a generate_music result (music_id) or a public audio URL. The scene's length follows the voices.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -853,6 +891,21 @@ Storyboard only. For use_case longtalk (one voice or song, up to 60 s) or talk2 
 | `speech_id` | string |  |  |
 | `music_id` | string |  |  |
 | `audio_url` | string |  |  |
+
+#### `make_video` — Make a video
+
+Makes a short video in one call from words, a picture or the person's own video (restyled). It uses the studio's GPU (counts toward the hourly render limit) and returns at once with project_id; poll get_status. A picture comes as `file`, `base64` or `image_id`; a video file is restyled with `prompt` as the new look. For films with scenes, characters and lines use create_project and the scene tools instead.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `prompt` | string | **yes** | Words or picture: what is seen, what moves, how the camera moves and what is heard, one paragraph (a picture with just "animate this" is fine: the studio adds gentle, natural movement). Video file only: the new look, e.g. a hand-drawn cartoon. |
+| `file` | object {download_url, file_id} |  | The person's picture (PNG/JPEG/WebP, up to 16 MB) or video (MP4/MOV/WebM, up to 95 MB) as a conversation file. |
+| `base64` | string |  | Alternative to `file`: the picture's or video's bytes. |
+| `filename` | string |  | The file's name; its extension decides picture or video (.mp4/.mov/.webm = video); without one the bytes decide. |
+| `image_id` | string |  | A picture made with generate_image, as the first frame. |
+| `orientation` | string — one of: `portrait`, `landscape`, `square` |  | portrait = 9:16 (phones), landscape = 16:9, square = 1:1. Default portrait. |
+| `seconds` | integer (≥ 3, ≤ 15) |  | Length from words or a picture (default 10). A restyled video keeps its own length, up to 14 s. |
+| `title` | string |  | Optional; the prompt's start by default. |
 
 #### `my_library` — My library *(read-only)*
 
@@ -864,7 +917,7 @@ The person's Library of characters, places, props, styles and voices, kept for e
 
 #### `list_characters` — List characters *(read-only)*
 
-Storyboard only. The project's characters, places, props (outfits, objects) and styles: description, picture (picture_url), what goes with them, their voice, and whether the person has chosen the look.
+Lists an existing project's characters, places, props (outfits, objects) and styles (storyboard projects only): description, picture (picture_url), what goes with them, their voice, and whether the person has chosen the look.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -872,7 +925,7 @@ Storyboard only. The project's characters, places, props (outfits, objects) and 
 
 #### `set_characters` — Add or change characters
 
-Storyboard only. Add or change characters, places, props and styles by name. Give each character the story's own description (age, skin, hair, clothes), a `voice` brief (gender, age, pitch, timbre, pace, accent) -- their own voice is designed from it -- and `goes_with`: the props (outfit, objects) and style that always come with them. A picture the person gives (image_id or picture_url) is their look; a character sheet (several views side by side) is cut into views automatically.
+In an existing project: add or change characters, places, props and styles by name (storyboard projects only). Give each character the story's own description (age, skin, hair, clothes), a `voice` brief (gender, age, pitch, timbre, pace, accent) -- their own voice is designed from it -- and `goes_with`: the props (outfit, objects) and style that always come with them. A picture the person gives (image_id or picture_url) is their look; a character sheet (several views side by side) is cut into views automatically.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -882,7 +935,7 @@ Storyboard only. Add or change characters, places, props and styles by name. Giv
 
 #### `draw_characters` — Draw characters
 
-Storyboard only. Pictures for the characters, places, props and styles that have none (or `names`, or `again` to redraw). Then show them to the person and ask them to choose: nothing else is made with a character until choose_looks.
+In an existing project: draw pictures for the characters, places, props and styles that have none (or `names`, or `again` to redraw; storyboard projects only). Then show them to the person and ask them to choose: nothing else is made with a character until choose_looks.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -894,16 +947,17 @@ Storyboard only. Pictures for the characters, places, props and styles that have
 
 #### `choose_looks` — Choose characters' looks
 
-Record that the person has chosen these characters' looks (omit `characters` for all of them). Call it ONLY when the person said so. Until then no scene picture, voice or video is made with a character.
+In an existing project: record that the person has chosen these characters' looks (omit `characters` for all of them). Call it ONLY after showing the person the pictures and hearing their choice. Until then no scene picture, voice or video is made with a character.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
 | `characters` | array of string |  |  |
+| `person_chose` | boolean | **yes** | true = the person saw the pictures and chose. Never set it on your own judgement. |
 
 #### `design_voice` — Design a character's voice
 
-Design (or redesign) a character's own voice from a voice brief (or their description). expressive=true keeps the same voice but makes it livelier (a new sample in their own attitude) -- use it when their lines sound flat or robotic. Their lines are voiced again in it.
+In an existing project: design (or redesign) a character's own voice from a voice brief (or their description). expressive=true keeps the same voice but makes it livelier (a new sample in their own attitude) -- use it when their lines sound flat or robotic. Their lines are voiced again in it.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -927,18 +981,65 @@ Change something in a scene's picture (scene) or a character's picture (characte
 
 #### `use_picture` — Use a picture
 
-Put an image (an edit_picture option, a generate_image result) in as a scene's picture or a character's picture (that also chooses the character's look).
+Put a picture in as a scene's picture (it becomes that scene's first frame) or a character's picture (that also chooses the character's look). PREFERRED: draw scene pictures with YOUR OWN image tool and pass them here as `file` (or base64 / picture_url); the studio turns them into video. No image tool? Use a studio picture (generate_image, edit_picture) as image_id, or draw_scene_pictures.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
 | `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
-| `image_id` | string | **yes** |  |
+| `image_id` | string |  |  |
+| `file` | object {download_url, file_id} |  | A picture in this conversation (one you generated or the person attached). |
+| `base64` | string |  |  |
+| `picture_url` | string |  |  |
 | `scene` | integer (≥ 1) |  |  |
 | `character` | string |  |  |
 
+#### `add_character_sheet` — Add a character or place from one picture
+
+In an existing project: make a character or place from ONE reference-sheet picture (the best way). Draw the sheet with your own image tool, or with generate_image if you have none (a turnaround on a plain background: front, three-quarter, side, back and a face close-up; for a place: the main view plus wide / reverse / detail / aerial views) and pass it here. The studio's own model cuts it into views, says which is which, writes the description and (for a character) a voice brief, and makes the asset every scene draws from. One plain picture also works: the studio then draws the other views itself. Same name again = replace that look. person_chose=true only if the person approved this look; else show them and call choose_looks after.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
+| `file` | object {download_url, file_id} |  | A picture in this conversation (one you generated or the person attached). |
+| `base64` | string |  | Alternative: the picture's bytes, base64. |
+| `picture_url` | string |  | Alternative: a public picture URL. |
+| `image_id` | string |  | Alternative: a studio picture. |
+| `name` | string |  | The character's or place's name. |
+| `kind` | string — one of: `character`, `location`, `prop` |  | Leave out to let the studio decide from the picture. |
+| `description` | string |  | Optional: what the story says about them. |
+| `voice` | string |  | Optional voice brief (characters), e.g. "warm older woman, slow, Burmese". |
+| `person_chose` | boolean |  |  |
+
+#### `review_scenes` — Review the scene pictures *(read-only)*
+
+Shows an existing project's scene pictures as ONE contact sheet (a single image) plus the studio's own judge verdict per scene (score, problems, suggested fix) and a continuity check of the whole sequence against the character sheets. Look at it and critique: does each scene show the story moment, with the right characters in their approved looks and the film's style? Then send ALL fixes in one revise_scenes call. Pictures without a verdict are judged in the background (call again in a few minutes). Cheap: use it instead of get_image on each scene.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
+| `sheet` | boolean |  | include the contact sheet (default true) |
+
+#### `revise_scenes` — Fix scene pictures from notes
+
+Fix many scenes in ONE call: [{scene, note, redraw?}]. Each note is a plain instruction for that scene's picture ("the turtle bites the middle of the stick; the geese hold the ends in their beaks"). The studio edits the picture (or draws it again when redraw=true -- for a wrong composition), judges the new one against the current one and keeps the better. Runs in the background, one scene at a time (~30-60 s each); then call review_scenes.
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
+| `notes` | array of object | **yes** |  |
+
+#### `set_lines` — Add spoken lines
+
+What is SAID in an editor production: dialogue and narration under scenes, each line voiced automatically in its speaker's own voice (designed from the character's voice brief, a preset, or a cloned sample). speaker = a character's name, or a narrator added with set_characters(kind=voice); leave it out for an unassigned line. Lip-sync (longtalk/talk2) scenes speak the lines under them; other scenes play them over the picture. delivery = how to say it ("whispering, scared").
+
+| Argument | Type | Required | Notes |
+|---|---|---|---|
+| `project_id` | string | **yes** | A project id, e.g. prj_1a2b… |
+| `lines` | array of object | **yes** |  |
+
 #### `draw_scene_pictures` — Draw scene pictures
 
-Storyboard only. Draw each scene's picture (or `scenes`) from its characters, their outfits and its place, keeping each character the same person; scenes of one camera set-up are made from its first picture, and a reviewer checks faces, text and the room and fixes or redraws by itself. redraw=true draws pictures again (e.g. when characters look different from scene to scene). Runs in the background; get_status shows progress. No video is made.
+In an existing project: draw each scene's picture (or `scenes`; storyboard projects only) from its characters, their outfits and its place, keeping each character the same person; scenes of one camera set-up are made from its first picture, and a reviewer checks faces, text and the room and fixes or redraws by itself. redraw=true draws pictures again (e.g. when characters look different from scene to scene). Runs in the background; get_status shows progress. No video is made.
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
@@ -948,7 +1049,7 @@ Storyboard only. Draw each scene's picture (or `scenes`) from its characters, th
 
 #### `share_to_batiyao` — Share to Batiyao
 
-Share a finished item to the person's Batiyao: kind project (its film), image, speech or music. mode post (text up to 500 characters, no #hashtags; COSTS the person 1.0 BuckBuck -- confirm_spend only after they agreed) or story (free; a picture or a video up to 30 s; safe for everyone).
+Posts a finished item to the person's Batiyao (a post COSTS them 1.0 BuckBuck; a story is free): kind project (its film), image, speech or music. mode post (text up to 500 characters, no #hashtags; COSTS the person 1.0 BuckBuck -- confirm_spend only after they agreed) or story (free; a picture or a video up to 30 s; safe for everyone).
 
 | Argument | Type | Required | Notes |
 |---|---|---|---|
