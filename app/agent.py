@@ -55,6 +55,10 @@ router = APIRouter()
 
 MAX_ROUNDS = 6                 # planner calls per turn (continue / self-fix rounds)
 EXECUTOR_TRIES = 3             # calls per step, including executor repairs
+# The CPU executor's call on Ollama: at most this long (normal repairs take ~35 s). On 2026-12-27
+# one stalled for its full 600 s while Ollama tried to make room for qwen4 beside it, and every
+# qwen4 call on the machine (Batiyao's text tools, the planner) waited behind it.
+EXECUTOR_TIMEOUT_S = 150.0
 # Renewed before every planner call, so this only bounds how long a lease outlives a
 # crashed or restarted process. It was 900 s: a deploy mid-turn left the card held,
 # idle, for up to 15 minutes (2026-11-24). The lease id is also kept on disk and
@@ -1533,9 +1537,9 @@ async def _executor_fix(thread_id: str, step: dict, schema: dict, draft: dict,
             "tools": [{"type": "function", "function": {
                 "name": name, "description": tools()[name]["description"][:1500],
                 "parameters": schema}}],
-            "options": options}, timeout=600)
+            "options": options}, timeout=600 if on_gpu else EXECUTOR_TIMEOUT_S)
     except Exception as exc:                                   # noqa: BLE001
-        log.warning("executor (%s) failed: %s", model, exc)
+        log.warning("executor (%s) failed: %s", model, type(exc).__name__ if not str(exc) else exc)
         return None, model
     for call in (result.get("message") or {}).get("tool_calls") or []:
         fn = call.get("function") or {}
